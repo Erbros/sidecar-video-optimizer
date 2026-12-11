@@ -1,0 +1,366 @@
+.svopt-dashboard-wrap {
+	max-width: 980px;
+}
+
+.svopt-live-banner {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 16px;
+	margin: 16px 0;
+	padding: 14px 18px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-left-width: 4px;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.svopt-live-banner.svopt-state-idle {
+	border-left-color: #00a32a;
+}
+
+.svopt-live-banner.svopt-state-processing,
+.svopt-live-banner.svopt-state-scanning {
+	border-left-color: #2271b1;
+}
+
+.svopt-live-banner.svopt-state-paused {
+	border-left-color: #dba617;
+}
+
+.svopt-live-banner.svopt-state-offline {
+	border-left-color: #d63638;
+}
+
+.svopt-banner-left {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	min-width: 0;
+}
+
+.svopt-status-dot {
+	width: 11px;
+	height: 11px;
+	border-radius: 50%;
+	flex-shrink: 0;
+	background: #8c8f94;
+}
+
+.svopt-state-idle .svopt-status-dot {
+	background: #00a32a;
+}
+
+.svopt-state-processing .svopt-status-dot,
+.svopt-state-scanning .svopt-status-dot {
+	background: #2271b1;
+	animation: svopt-pulse 1.5s ease-in-out infinite;
+}
+
+.svopt-state-paused .svopt-status-dot {
+	background: #dba617;
+}
+
+.svopt-state-offline .svopt-status-dot {
+	background: #d63638;
+}
+
+@keyframes svopt-pulse {
+	0%, 100% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.35;
+	}
+}
+
+.svopt-status-headline {
+	font-size: 14px;
+	font-weight: 600;
+	color: #1d2327;
+	word-break: break-word;
+}
+
+.svopt-status-subline {
+	font-size: 12px;
+	color: #50575e;
+	margin-top: 2px;
+}
+
+.svopt-encoder-badge {
+	display: inline-block;
+	padding: 3px 9px;
+	font-size: 12px;
+	font-weight: 500;
+	border-radius: 999px;
+	background: #f0f0f1;
+	color: #1d2327;
+	border: 1px solid #dcdcde;
+	white-space: nowrap;
+}
+
+.svopt-inline-error {
+	margin: 0 0 16px;
+}
+
+.svopt-kpi-grid {
+	display: grid;
+	grid-template-columns: repeat(4, minmax(0, 1fr));
+	gap: 12px;
+	margin-bottom: 18px;
+}
+
+.svopt-kpi-card {
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	padding: 14px 16px;
+	box-sizing: border-box;
+}
+
+.svopt-kpi-label {
+	font-size: 12px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	color: #50575e;
+}
+
+.svopt-kpi-value {
+	font-size: 24px;
+	font-weight: 600;
+	color: #1d2327;
+	margin: 6px 0 4px;
+	line-height: 1.2;
+}
+
+.svopt-kpi-sub {
+	font-size: 12px;
+	color: #646970;
+}
+
+.svopt-status-card,
+.svopt-recent-card {
+	max-width: 100%;
+	margin-bottom: 20px;
+}
+
+.svopt-status-table {
+	border: 0;
+}
+
+.svopt-action-row {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px;
+	margin-top: 14px;
+}
+
+.svopt-action-form {
+	margin: 0;
+}
+
+.svopt-live-indicator {
+	margin-left: auto;
+	font-size: 12px;
+	color: #646970;
+}
+
+.svopt-badge {
+	display: inline-block;
+	padding: 2px 8px;
+	font-size: 12px;
+	border-radius: 3px;
+	font-weight: 500;
+}
+
+.svopt-badge-transcoded {
+	background: #edfaef;
+	color: #005c12;
+	border: 1px solid #a7e2b2;
+}
+
+.svopt-badge-fast_path {
+	background: #f0f6fc;
+	color: #0a4b78;
+	border: 1px solid #b8d7f0;
+}
+
+.svopt-badge-pending {
+	background: #fcf9e8;
+	color: #614200;
+	border: 1px solid #e6d394;
+}
+
+.svopt-badge-untracked {
+	background: #f0f0f1;
+	color: #50575e;
+	border: 1px solid #dcdcde;
+}
+
+@media (max-width: 900px) {
+	.svopt-kpi-grid {
+		grid-template-columns: repeat(2, minmax(0, 1fr));
+	}
+}
+
+@media (max-width: 560px) {
+	.svopt-kpi-grid {
+		grid-template-columns: 1fr;
+	}
+	.svopt-live-banner {
+		flex-direction: column;
+		align-items: flex-start;
+	}
+	.svopt-live-indicator {
+		margin-left: 0;
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.svopt-state-processing .svopt-status-dot,
+	.svopt-state-scanning .svopt-status-dot {
+		animation: none;
+	}
+}
+
+.svopt-formats-grid {
+	display: grid;
+	grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+	gap: 10px;
+	max-width: 960px;
+	margin-bottom: 10px;
+}
+
+.svopt-format-card {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+	padding: 10px 12px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 6px;
+	cursor: pointer;
+	transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.svopt-format-card:hover {
+	border-color: #2271b1;
+	box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);
+}
+
+.svopt-format-card-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+}
+
+.svopt-format-check-wrap {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+}
+
+.svopt-format-label {
+	font-size: 13px;
+	color: #1d2327;
+}
+
+.svopt-format-mime code {
+	font-size: 11px;
+	padding: 1px 5px;
+	background: #f6f7f7;
+	border-radius: 3px;
+}
+
+.svopt-format-note {
+	font-size: 12px;
+	color: #646970;
+	line-height: 1.35;
+}
+
+.svopt-format-badge {
+	font-size: 10px;
+	font-weight: 600;
+	text-transform: uppercase;
+	letter-spacing: 0.03em;
+	padding: 2px 6px;
+	border-radius: 999px;
+	white-space: nowrap;
+}
+
+.svopt-format-badge-required {
+	background: #edfaef;
+	color: #005c12;
+	border: 1px solid #a7e2b2;
+}
+
+.svopt-format-badge-core {
+	background: #f0f6fc;
+	color: #0a4b78;
+	border: 1px solid #b8d7f0;
+}
+
+.svopt-format-badge-extra {
+	background: #f0f0f1;
+	color: #50575e;
+	border: 1px solid #dcdcde;
+}
+
+.svopt-size-increase {
+	color: #996800;
+	font-weight: 500;
+}
+
+.svopt-mbps-control {
+	display: inline-flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.svopt-step-btn {
+	min-width: 30px;
+	padding: 0 8px !important;
+	font-weight: 600;
+	line-height: 28px !important;
+	text-align: center;
+}
+
+.svopt-mbps-input {
+	width: 72px !important;
+	text-align: center;
+}
+
+.svopt-mbps-unit {
+	font-weight: 600;
+	color: #1d2327;
+}
+
+.svopt-size-estimate {
+	font-size: 12px;
+	color: #50575e;
+	background: #f6f7f7;
+	border: 1px solid #dcdcde;
+	border-radius: 4px;
+	padding: 3px 8px;
+}
+
+.column-svopt_optimization {
+	width: 155px;
+}
+
+.svopt-media-meta {
+	margin-top: 4px;
+	font-size: 12px;
+	color: #50575e;
+	line-height: 1.35;
+}
+
+.svopt-media-meta code {
+	font-size: 11px;
+	padding: 1px 4px;
+}
