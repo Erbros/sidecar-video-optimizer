@@ -42,9 +42,9 @@ class SVOPT_Poster_Manager {
 
 		$paths           = svopt_get_upload_paths();
 		$poster_rel_path = ltrim( str_replace( '\\', '/', $poster_rel_path ), '/' );
-		$poster_abs_path = $paths['basedir'] . '/' . $poster_rel_path;
+		$poster_abs_path = svopt_resolve_upload_path( $poster_rel_path, true );
 
-		if ( ! file_exists( $poster_abs_path ) || ! is_readable( $poster_abs_path ) ) {
+		if ( '' === $poster_abs_path || ! is_readable( $poster_abs_path ) ) {
 			return 0;
 		}
 

@@ -25,6 +25,20 @@
 		}
 	}
 
+	function safeAdminUrl( url ) {
+		if ( typeof url === 'string' && /^(https?:\/\/|\/)/i.test( url ) ) {
+			return url;
+		}
+		return '#';
+	}
+
+	function sanitizeClassToken( token, fallback ) {
+		if ( typeof token === 'string' && /^[a-z0-9_-]+$/i.test( token ) ) {
+			return token;
+		}
+		return fallback;
+	}
+
 	function statusLabel( status ) {
 		switch ( status ) {
 			case 'transcoded':
@@ -33,6 +47,8 @@
 				return __( 'Already Optimal', 'sidecar-video-optimizer' );
 			case 'pending':
 				return __( 'Awaiting Sidecar', 'sidecar-video-optimizer' );
+			case 'failed':
+				return __( 'Failed', 'sidecar-video-optimizer' );
 			default:
 				return __( 'Not Yet Processed', 'sidecar-video-optimizer' );
 		}
@@ -77,12 +93,17 @@
 			return;
 		}
 
-		var state = sidecar.state || 'offline';
+		var isRemote = sidecar.mode === 'remote';
+		var state = sanitizeClassToken( sidecar.state || 'offline', 'offline' );
 		banner.className = 'svopt-live-banner svopt-state-' + state;
 
-		var encoder = sidecar.vaapi_available
-			? __( 'Intel VAAPI', 'sidecar-video-optimizer' )
-			: __( 'CPU libx264', 'sidecar-video-optimizer' );
+		var encoder = sidecar.hw_accel_label
+			? String( sidecar.hw_accel_label )
+			: sidecar.nvenc_available
+				? __( 'NVIDIA NVENC', 'sidecar-video-optimizer' )
+				: sidecar.vaapi_available
+					? __( 'VAAPI GPU', 'sidecar-video-optimizer' )
+					: __( 'CPU libx264', 'sidecar-video-optimizer' );
 		setText( 'svopt-encoder-badge', encoder );
 
 		var headline;
@@ -99,26 +120,43 @@
 		} else if ( state === 'paused' ) {
 			headline = __( 'Sidecar Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
 		} else if ( state === 'idle' ) {
-			headline = __( 'Sidecar Online — Watching /uploads for new videos', 'sidecar-video-optimizer' );
+			headline = isRemote
+				? __( 'Remote Worker Online — Polling WordPress queue', 'sidecar-video-optimizer' )
+				: __( 'Sidecar Online — Watching /uploads for new videos', 'sidecar-video-optimizer' );
 		} else {
-			headline = __( 'Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
+			headline = isRemote
+				? __( 'Remote Worker Offline — Not responding', 'sidecar-video-optimizer' )
+				: __( 'Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
 		}
 		setText( 'svopt-status-headline', headline );
 
 		var subline;
 		if ( state !== 'offline' ) {
-			subline = __( 'Connected to sidecar container', 'sidecar-video-optimizer' );
+			subline = isRemote
+				? __( 'Connected to remote worker over HTTPS/REST', 'sidecar-video-optimizer' )
+				: __( 'Connected to sidecar container', 'sidecar-video-optimizer' );
 		} else if ( typeof sidecar.heartbeat_age === 'number' ) {
-			subline = sprintf(
-				/* translators: %s: elapsed time since sidecar was last seen */
-				__( 'Last seen %s ago — ensure the sidecar container is running and sharing /uploads.', 'sidecar-video-optimizer' ),
-				formatElapsed( sidecar.heartbeat_age )
-			);
+			subline = isRemote
+				? sprintf(
+						/* translators: %s: elapsed time since remote worker was last seen */
+						__( 'Last seen %s ago — ensure the remote worker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
+						formatElapsed( sidecar.heartbeat_age )
+				  )
+				: sprintf(
+						/* translators: %s: elapsed time since sidecar was last seen */
+						__( 'Last seen %s ago — ensure the sidecar container is running and sharing /uploads.', 'sidecar-video-optimizer' ),
+						formatElapsed( sidecar.heartbeat_age )
+				  );
 		} else {
-			subline = __(
-				'Ensure the sidecar container is running and sharing the /uploads volume.',
-				'sidecar-video-optimizer'
-			);
+			subline = isRemote
+				? __(
+						'Start your remote Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).',
+						'sidecar-video-optimizer'
+				  )
+				: __(
+						'Ensure the sidecar container is running and sharing the /uploads volume.',
+						'sidecar-video-optimizer'
+				  );
 		}
 		if ( sidecar.scan_requested && state !== 'scanning' ) {
 			subline += ' · ' + __( 'Scan queued…', 'sidecar-video-optimizer' );
@@ -169,15 +207,28 @@
 		setText( 'svopt-kpi-transcoded', String( stats.transcoded_count || 0 ) );
 		setText( 'svopt-kpi-fastpath', String( stats.fast_path_count || 0 ) );
 		setText( 'svopt-kpi-unprocessed', String( stats.unprocessed_count || 0 ) );
-		setText(
-			'svopt-kpi-unprocessed-sub',
-			sprintf(
-				/* translators: 1: pending newly uploaded count, 2: older untracked count */
-				__( '%1$d newly uploaded · %2$d older untracked', 'sidecar-video-optimizer' ),
-				stats.pending_count || 0,
-				stats.untracked_count || 0
-			)
-		);
+
+		var failedCount = Number( stats.failed_count || 0 );
+		var subText = failedCount > 0
+			? sprintf(
+					/* translators: 1: pending newly uploaded count, 2: older untracked count, 3: failed job count */
+					__( '%1$d newly uploaded · %2$d older untracked · %3$d failed', 'sidecar-video-optimizer' ),
+					stats.pending_count || 0,
+					stats.untracked_count || 0,
+					failedCount
+			  )
+			: sprintf(
+					/* translators: 1: pending newly uploaded count, 2: older untracked count */
+					__( '%1$d newly uploaded · %2$d older untracked', 'sidecar-video-optimizer' ),
+					stats.pending_count || 0,
+					stats.untracked_count || 0
+			  );
+		setText( 'svopt-kpi-unprocessed-sub', subText );
+
+		var retryForm = byId( 'svopt-retry-failed-form' );
+		if ( retryForm ) {
+			retryForm.hidden = failedCount <= 0;
+		}
 
 		if ( ( stats.total_orig_bytes || 0 ) > 0 ) {
 			var pct = Number( stats.saved_percent || 0 );
@@ -261,17 +312,23 @@
 
 			var titleTd = document.createElement( 'td' );
 			var link = document.createElement( 'a' );
-			link.href = item.edit_url || '#';
+			link.href = safeAdminUrl( item.edit_url );
 			link.textContent = item.title || '#' + item.id;
 			titleTd.appendChild( link );
 			tr.appendChild( titleTd );
 
 			var statusTd = document.createElement( 'td' );
 			var badge = document.createElement( 'span' );
-			var st = item.status || 'untracked';
+			var st = sanitizeClassToken( item.status || 'untracked', 'untracked' );
 			badge.className = 'svopt-badge svopt-badge-' + st;
 			badge.textContent = statusLabel( st );
 			statusTd.appendChild( badge );
+			if ( st === 'failed' && item.last_error ) {
+				var errDiv = document.createElement( 'div' );
+				errDiv.className = 'svopt-media-error';
+				errDiv.textContent = item.last_error;
+				statusTd.appendChild( errDiv );
+			}
 			tr.appendChild( statusTd );
 
 			var codecTd = document.createElement( 'td' );
@@ -401,14 +458,188 @@
 		}
 	}
 
+	function initRemoteConnectionControls() {
+		var confirmForms = document.querySelectorAll( 'form[data-svopt-confirm]' );
+		Array.prototype.forEach.call( confirmForms, function ( form ) {
+			form.addEventListener( 'submit', function ( evt ) {
+				var msg = form.getAttribute( 'data-svopt-confirm' );
+				if ( msg && ! window.confirm( msg ) ) {
+					evt.preventDefault();
+				}
+			} );
+		} );
+
+		var copyButtons = document.querySelectorAll( '.svopt-copy-btn' );
+		Array.prototype.forEach.call( copyButtons, function ( btn ) {
+			btn.addEventListener( 'click', function () {
+				var targetId = btn.getAttribute( 'data-svopt-copy-target' );
+				var el = targetId ? byId( targetId ) : null;
+				if ( ! el ) {
+					return;
+				}
+				var value = el.value || '';
+				var originalText = btn.textContent;
+
+				function showCopied() {
+					btn.textContent = __( 'Copied!', 'sidecar-video-optimizer' );
+					window.setTimeout( function () {
+						btn.textContent = originalText;
+					}, 1500 );
+				}
+
+				if ( navigator.clipboard && navigator.clipboard.writeText ) {
+					navigator.clipboard.writeText( value ).then( showCopied ).catch( function () {} );
+				} else {
+					var wasPassword = el.type === 'password';
+					if ( wasPassword ) {
+						el.type = 'text';
+					}
+					el.select();
+					try {
+						document.execCommand( 'copy' );
+						showCopied();
+					} catch ( e ) {
+						// Ignore fallback copy error.
+					}
+					if ( wasPassword ) {
+						el.type = 'password';
+					}
+				}
+			} );
+		} );
+	}
+
 	document.addEventListener( 'DOMContentLoaded', function () {
 		initBitrateControls();
+		initRemoteConnectionControls();
 
 		if ( ! byId( 'svopt-live-banner' ) ) {
 			return;
 		}
 
 		var timerId = null;
+		var latestRecentItems = [];
+		var toggleActivityBtn = byId( 'svopt-toggle-activity-btn' );
+		var initialTotal = toggleActivityBtn ? Number( toggleActivityBtn.getAttribute( 'data-total' ) || 0 ) : 0;
+		var activityState = {
+			expanded: false,
+			pageSize: 50,
+			loadedItems: [],
+			total: initialTotal,
+			hasMore: false,
+			loading: false,
+		};
+
+		function updateActivityChrome() {
+			var titleEl = byId( 'svopt-activity-title' );
+			var footerEl = byId( 'svopt-activity-footer' );
+			var loadMoreBtn = byId( 'svopt-load-more-activity-btn' );
+
+			if ( titleEl ) {
+				titleEl.textContent = activityState.expanded
+					? __( 'All Video Activity', 'sidecar-video-optimizer' )
+					: __( 'Recent Video Activity', 'sidecar-video-optimizer' );
+			}
+
+			if ( toggleActivityBtn ) {
+				if ( activityState.expanded ) {
+					toggleActivityBtn.hidden = false;
+					toggleActivityBtn.textContent = __( 'Show Recent Only', 'sidecar-video-optimizer' );
+				} else {
+					toggleActivityBtn.hidden = activityState.total <= 5;
+					toggleActivityBtn.textContent = sprintf(
+						/* translators: %d: total number of videos */
+						__( 'Show All Activity (%d)', 'sidecar-video-optimizer' ),
+						activityState.total
+					);
+				}
+			}
+
+			if ( footerEl ) {
+				footerEl.hidden = ! activityState.expanded;
+				if ( activityState.expanded ) {
+					setText(
+						'svopt-activity-count',
+						sprintf(
+							/* translators: 1: loaded video count, 2: total video count */
+							__( 'Showing %1$d of %2$d videos', 'sidecar-video-optimizer' ),
+							activityState.loadedItems.length,
+							activityState.total
+						)
+					);
+				}
+			}
+
+			if ( loadMoreBtn ) {
+				loadMoreBtn.hidden = ! ( activityState.expanded && activityState.hasMore );
+				loadMoreBtn.disabled = activityState.loading;
+			}
+		}
+
+		function fetchActivityPage( limit, offset, append ) {
+			if ( activityState.loading ) {
+				return Promise.resolve();
+			}
+			activityState.loading = true;
+			updateActivityChrome();
+
+			return apiFetch( {
+				path:
+					'/sidecar-video-optimizer/v1/activity?limit=' +
+					encodeURIComponent( limit ) +
+					'&offset=' +
+					encodeURIComponent( offset ),
+			} )
+				.then( function ( resp ) {
+					if ( ! resp || ! Array.isArray( resp.items ) ) {
+						return;
+					}
+					activityState.total = Number( resp.total || 0 );
+					activityState.hasMore = !! resp.has_more;
+					activityState.loadedItems = append
+						? activityState.loadedItems.concat( resp.items )
+						: resp.items;
+					if ( activityState.expanded ) {
+						renderRecent( activityState.loadedItems );
+					}
+				} )
+				.catch( function () {
+					// Preserve current rows on transient poll error.
+				} )
+				.finally( function () {
+					activityState.loading = false;
+					updateActivityChrome();
+				} );
+		}
+
+		if ( toggleActivityBtn ) {
+			toggleActivityBtn.addEventListener( 'click', function () {
+				if ( activityState.expanded ) {
+					activityState.expanded = false;
+					updateActivityChrome();
+					if ( latestRecentItems.length > 0 ) {
+						renderRecent( latestRecentItems );
+					} else {
+						fetchActivityPage( 5, 0, false ).then( function () {
+							renderRecent( activityState.loadedItems );
+						} );
+					}
+				} else {
+					activityState.expanded = true;
+					fetchActivityPage( activityState.pageSize, 0, false );
+				}
+			} );
+		}
+
+		var loadMoreActivityBtn = byId( 'svopt-load-more-activity-btn' );
+		if ( loadMoreActivityBtn ) {
+			loadMoreActivityBtn.addEventListener( 'click', function () {
+				if ( ! activityState.expanded || ! activityState.hasMore ) {
+					return;
+				}
+				fetchActivityPage( activityState.pageSize, activityState.loadedItems.length, true );
+			} );
+		}
 
 		function clearTimer() {
 			if ( timerId !== null ) {
@@ -445,7 +676,17 @@
 					renderBanner( data.sidecar );
 					renderKpis( data.stats );
 					renderSystemRows( data.system );
-					renderRecent( data.recent_videos );
+					latestRecentItems = Array.isArray( data.recent_videos ) ? data.recent_videos : [];
+					if ( data.stats && typeof data.stats.total_videos === 'number' ) {
+						activityState.total = data.stats.total_videos;
+					}
+					if ( activityState.expanded ) {
+						var visibleLimit = Math.min( 200, Math.max( activityState.pageSize, activityState.loadedItems.length ) );
+						fetchActivityPage( visibleLimit, 0, false );
+					} else {
+						renderRecent( latestRecentItems );
+						updateActivityChrome();
+					}
 					setText( 'svopt-live-indicator', __( 'Live auto-refresh active', 'sidecar-video-optimizer' ) );
 					schedule( nextDelay( data ) );
 				} )
@@ -463,6 +704,7 @@
 			}
 		} );
 
+		updateActivityChrome();
 		schedule( config.pollActiveMs || 4000 );
 	} );
 } )( window.wp );

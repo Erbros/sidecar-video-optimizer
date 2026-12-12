@@ -74,6 +74,34 @@ class SVOPT_Editor_Sync {
 				},
 			)
 		);
+
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/activity',
+			array(
+				'methods'             => WP_REST_Server::READABLE,
+				'callback'            => array( $this, 'get_activity_list' ),
+				'permission_callback' => function () {
+					return current_user_can( 'manage_options' );
+				},
+				'args'                => array(
+					'limit'  => array(
+						'default'           => 50,
+						'sanitize_callback' => 'absint',
+						'validate_callback' => function ( $param ) {
+							return is_numeric( $param ) && (int) $param >= 1 && (int) $param <= 200;
+						},
+					),
+					'offset' => array(
+						'default'           => 0,
+						'sanitize_callback' => 'absint',
+						'validate_callback' => function ( $param ) {
+							return is_numeric( $param ) && (int) $param >= 0;
+						},
+					),
+				),
+			)
+		);
 	}
 
 	/**
@@ -118,25 +146,9 @@ class SVOPT_Editor_Sync {
 			$last_sync_text = __( 'No videos synced yet', 'sidecar-video-optimizer' );
 		}
 
-		$recent = array();
-		if ( isset( $stats['recent_videos'] ) && is_array( $stats['recent_videos'] ) ) {
-			foreach ( $stats['recent_videos'] as $item ) {
-				$orig  = isset( $item['orig_bytes'] ) ? (int) $item['orig_bytes'] : 0;
-				$opt   = isset( $item['opt_bytes'] ) ? (int) $item['opt_bytes'] : 0;
-				$saved = isset( $item['saved_bytes'] ) ? (int) $item['saved_bytes'] : 0;
-
-				$item['orig_formatted'] = $orig > 0 ? size_format( $orig, 1 ) : '—';
-				$item['opt_formatted']  = $opt > 0 ? size_format( $opt, 1 ) : '—';
-				if ( $saved > 0 ) {
-					$item['saved_formatted'] = size_format( $saved, 1 );
-				} elseif ( $saved < 0 ) {
-					$item['saved_formatted'] = '+' . size_format( abs( $saved ), 1 );
-				} else {
-					$item['saved_formatted'] = '—';
-				}
-				$recent[] = $item;
-			}
-		}
+		$recent = isset( $stats['recent_videos'] ) && is_array( $stats['recent_videos'] )
+			? $this->meta_sync->format_activity_items( $stats['recent_videos'] )
+			: array();
 		unset( $stats['recent_videos'] );
 
 		$net_saved                      = (int) $stats['total_saved_bytes'];
@@ -146,20 +158,42 @@ class SVOPT_Editor_Sync {
 			? '+' . size_format( abs( $net_saved ), 1 )
 			: size_format( $net_saved, 1 );
 
+		$settings = svopt_get_settings();
+		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+
 		return rest_ensure_response(
 			array(
 				'sidecar'       => $sidecar,
 				'stats'         => $stats,
 				'recent_videos' => $recent,
 				'system'        => array(
+					'mode'             => $mode,
 					'uploads_dir'      => $paths['basedir'],
 					'uploads_writable' => wp_is_writable( $paths['basedir'] ),
-					'config_file'      => basename( $paths['config_file'] ),
+					'config_file'      => '.svopt/' . basename( $paths['config_file'] ),
 					'config_present'   => file_exists( $paths['config_file'] ),
 					'last_sync_text'   => $last_sync_text,
 				),
 			)
 		);
+	}
+
+	/**
+	 * Return paginated optimization activity across all Media Library video attachments.
+	 *
+	 * @param WP_REST_Request $request REST request object.
+	 * @return WP_REST_Response
+	 */
+	public function get_activity_list( WP_REST_Request $request ) {
+		$this->meta_sync->maybe_flush_queue_now();
+
+		$limit  = max( 1, min( 200, (int) ( $request->get_param( 'limit' ) ?? 50 ) ) );
+		$offset = max( 0, (int) ( $request->get_param( 'offset' ) ?? 0 ) );
+
+		$activity          = $this->meta_sync->get_activity_videos( $limit, $offset );
+		$activity['items'] = $this->meta_sync->format_activity_items( $activity['items'] );
+
+		return rest_ensure_response( $activity );
 	}
 
 	/**
@@ -180,12 +214,23 @@ class SVOPT_Editor_Sync {
 			);
 		}
 
-		if ( $post->post_parent > 0 && 'private' === get_post_status( $post->post_parent ) && ! current_user_can( 'read_post', $post->post_parent ) ) {
+		if ( ! current_user_can( 'read_post', $attachment_id ) ) {
 			return new WP_Error(
 				'svopt_forbidden',
 				__( 'You do not have permission to view this video status.', 'sidecar-video-optimizer' ),
 				array( 'status' => 403 )
 			);
+		}
+
+		if ( $post->post_parent > 0 ) {
+			$parent_status = get_post_status( $post->post_parent );
+			if ( ! in_array( $parent_status, array( 'publish', 'inherit' ), true ) && ! current_user_can( 'read_post', $post->post_parent ) ) {
+				return new WP_Error(
+					'svopt_forbidden',
+					__( 'You do not have permission to view this video status.', 'sidecar-video-optimizer' ),
+					array( 'status' => 403 )
+				);
+			}
 		}
 
 		// Flush pending sidecar queue items immediately so the editor updates in seconds instead of waiting on WP-Cron.
@@ -202,6 +247,8 @@ class SVOPT_Editor_Sync {
 			$state = ( 'fast_path' === $raw_status ) ? 'fast_path' : 'transcoded';
 		} elseif ( 'pending' === $raw_status ) {
 			$state = ( $elapsed >= 300 ) ? 'stale' : 'pending';
+		} elseif ( 'failed' === $raw_status ) {
+			$state = 'failed';
 		} else {
 			$state = 'idle';
 		}
@@ -209,6 +256,7 @@ class SVOPT_Editor_Sync {
 		$src        = $this->meta_sync->get_versioned_video_url( $attachment_id );
 		$poster_id  = (int) get_post_thumbnail_id( $attachment_id );
 		$poster_url = $poster_id > 0 ? (string) wp_get_attachment_url( $poster_id ) : '';
+		$last_error = ( 'failed' === $state ) ? sanitize_text_field( (string) get_post_meta( $attachment_id, '_svopt_last_error', true ) ) : '';
 
 		return rest_ensure_response(
 			array(
@@ -220,6 +268,7 @@ class SVOPT_Editor_Sync {
 				'poster_id'           => $poster_id,
 				'auto_featured_image' => ! empty( $settings['auto_featured_image'] ),
 				'elapsed'             => $elapsed,
+				'last_error'          => $last_error,
 			)
 		);
 	}

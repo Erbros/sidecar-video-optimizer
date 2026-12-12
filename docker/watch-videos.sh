@@ -2,14 +2,17 @@
 set -u
 
 UPLOADS_DIR="${UPLOADS_DIR:-/uploads}"
-CONFIG_FILE="${CONFIG_FILE:-${UPLOADS_DIR}/.sidecar-video-optimizer-config.json}"
-QUEUE_FILE="${QUEUE_FILE:-${UPLOADS_DIR}/.sidecar-video-optimizer.queue}"
-PROCESSED_LOG="${PROCESSED_LOG:-${UPLOADS_DIR}/.sidecar-video-optimizer-processed.log}"
-STATUS_FILE="${STATUS_FILE:-${UPLOADS_DIR}/.sidecar-video-optimizer-status.json}"
-SCAN_TRIGGER_FILE="${SCAN_TRIGGER_FILE:-${UPLOADS_DIR}/.sidecar-video-optimizer.scan}"
+STATE_DIR="${STATE_DIR:-${UPLOADS_DIR}/.svopt}"
+CONFIG_FILE="${CONFIG_FILE:-${STATE_DIR}/config.json}"
+QUEUE_FILE="${QUEUE_FILE:-${STATE_DIR}/queue}"
+PROCESSED_LOG="${PROCESSED_LOG:-${STATE_DIR}/processed.log}"
+STATUS_FILE="${STATUS_FILE:-${STATE_DIR}/status.json}"
+SCAN_TRIGGER_FILE="${SCAN_TRIGGER_FILE:-${STATE_DIR}/scan}"
 HEARTBEAT_INTERVAL="${HEARTBEAT_INTERVAL:-15}"
 VAAPI_DEVICE="${VAAPI_DEVICE:-/dev/dri/renderD128}"
 ENABLE_VAAPI="${ENABLE_VAAPI:-true}"
+ENABLE_NVENC="${ENABLE_NVENC:-auto}"
+NVENC_PRESET="${NVENC_PRESET:-p4}"
 VAAPI_STALL_SECONDS="${VAAPI_STALL_SECONDS:-30}"
 CPU_CORES="${CPU_CORES:-}"
 NICE_LEVEL="${NICE_LEVEL:-19}"
@@ -41,8 +44,13 @@ LAST_COMPLETED_STATUS=""
 LAST_COMPLETED_AT="0"
 LAST_ERROR=""
 VAAPI_AVAILABLE="false"
+VAAPI_VENDOR="unknown"
+VAAPI_DRIVER_LINE=""
 VAAPI_RC_MODE=""
 VAAPI_DRIVER_MODE=""
+NVENC_AVAILABLE="false"
+NVENC_PROBED="false"
+HW_ACCEL_LABEL="CPU libx264"
 CONFIG_LAST_SIG=""
 
 log_msg() {
@@ -107,11 +115,110 @@ start_heartbeat() {
     HEARTBEAT_PID="$!"
 }
 
+detect_vaapi_vendor() {
+    if [ "$VAAPI_AVAILABLE" != "true" ]; then
+        VAAPI_VENDOR="unknown"
+        return 0
+    fi
+    if [ -n "$VAAPI_DRIVER_LINE" ]; then
+        return 0
+    fi
+    if ! command -v vainfo >/dev/null 2>&1; then
+        VAAPI_VENDOR="generic"
+        return 0
+    fi
+
+    local vainfo_out driver_line driver_lower
+    if command -v timeout >/dev/null 2>&1; then
+        vainfo_out="$(timeout 5 vainfo --display drm --device "$VAAPI_DEVICE" 2>&1 || true)"
+    else
+        vainfo_out="$(vainfo --display drm --device "$VAAPI_DEVICE" 2>&1 || true)"
+    fi
+
+    driver_line="$(printf '%s\n' "$vainfo_out" | grep -i "Driver version:" | head -n 1 | sed 's/^[[:space:]]*//')"
+    VAAPI_DRIVER_LINE="$driver_line"
+    driver_lower="$(to_lower "$driver_line")"
+
+    case "$driver_lower" in
+        *intel*|*ihd*|*i965*)
+            VAAPI_VENDOR="intel"
+            ;;
+        *amd*|*radeon*|*"mesa gallium"*)
+            VAAPI_VENDOR="amd"
+            ;;
+        "")
+            VAAPI_VENDOR="generic"
+            ;;
+        *)
+            VAAPI_VENDOR="generic"
+            ;;
+    esac
+}
+
 detect_vaapi_available() {
     if [ "$ENABLE_VAAPI" = "true" ] && [ -r "$VAAPI_DEVICE" ] && [ -w "$VAAPI_DEVICE" ]; then
         VAAPI_AVAILABLE="true"
+        detect_vaapi_vendor
     else
         VAAPI_AVAILABLE="false"
+        VAAPI_VENDOR="unknown"
+    fi
+}
+
+detect_nvenc_available() {
+    local force_mode
+    force_mode="$(to_lower "${ENABLE_NVENC:-auto}")"
+
+    if [ "$force_mode" = "false" ] || [ "$force_mode" = "0" ] || [ "$force_mode" = "no" ]; then
+        NVENC_AVAILABLE="false"
+        NVENC_PROBED="true"
+        return 0
+    fi
+
+    if [ "$NVENC_PROBED" = "true" ]; then
+        return 0
+    fi
+    NVENC_PROBED="true"
+    NVENC_AVAILABLE="false"
+
+    if [ "$force_mode" = "auto" ]; then
+        local has_nvidia_hint="false"
+        if [ -e /dev/nvidia0 ] || [ -e /dev/nvidiactl ]; then
+            has_nvidia_hint="true"
+        elif [ -n "${NVIDIA_VISIBLE_DEVICES:-}" ] && [ "${NVIDIA_VISIBLE_DEVICES}" != "none" ] && [ "${NVIDIA_VISIBLE_DEVICES}" != "void" ]; then
+            has_nvidia_hint="true"
+        fi
+        if [ "$has_nvidia_hint" != "true" ]; then
+            return 0
+        fi
+    fi
+
+    if ! ffmpeg -hide_banner -encoders 2>/dev/null | grep -q 'h264_nvenc'; then
+        return 0
+    fi
+
+    if ffmpeg -nostdin -v error -f lavfi -i "color=c=black:s=256x256:d=0.1:r=10" -frames:v 1 -pix_fmt yuv420p -c:v h264_nvenc -f null - >/dev/null 2>&1; then
+        NVENC_AVAILABLE="true"
+    fi
+}
+
+compute_hw_accel_label() {
+    if [ "$NVENC_AVAILABLE" = "true" ]; then
+        HW_ACCEL_LABEL="NVIDIA NVENC"
+    elif [ "$VAAPI_AVAILABLE" = "true" ]; then
+        case "$VAAPI_VENDOR" in
+            intel)
+                HW_ACCEL_LABEL="Intel VAAPI"
+                ;;
+            amd)
+                HW_ACCEL_LABEL="AMD VAAPI"
+                ;;
+            *)
+                HW_ACCEL_LABEL="VAAPI"
+                ;;
+        esac
+    else
+        HW_ACCEL_LABEL="CPU libx264"
     fi
 }
 
@@ -119,21 +226,28 @@ write_status() {
     local state="${1:-idle}"
     local current_file="${2:-}"
     local current_codec="${3:-}"
-    local now_epoch status_dir tmp_status vaapi_json
+    local now_epoch status_dir tmp_status vaapi_json nvenc_json
 
     detect_vaapi_available
+    detect_nvenc_available
+    compute_hw_accel_label
     now_epoch="$(date +%s)"
     status_dir="$(dirname "$STATUS_FILE")"
     mkdir -p "$status_dir" 2>/dev/null || true
     tmp_status="${STATUS_FILE}.svopt.tmp"
     vaapi_json="false"
     [ "$VAAPI_AVAILABLE" = "true" ] && vaapi_json="true"
+    nvenc_json="false"
+    [ "$NVENC_AVAILABLE" = "true" ] && nvenc_json="true"
 
     if jq -cn \
         --arg state "$state" \
         --arg current_file "$current_file" \
         --arg current_codec "$current_codec" \
         --argjson vaapi_available "$vaapi_json" \
+        --arg vaapi_vendor "$VAAPI_VENDOR" \
+        --argjson nvenc_available "$nvenc_json" \
+        --arg hw_accel_label "$HW_ACCEL_LABEL" \
         --arg vaapi_device "$VAAPI_DEVICE" \
         --arg cpu_cores "${CPU_CORES:-all}" \
         --argjson started_at "${WATCHER_STARTED_AT:-0}" \
@@ -147,6 +261,9 @@ write_status() {
             current_file: $current_file,
             current_codec: $current_codec,
             vaapi_available: $vaapi_available,
+            vaapi_vendor: $vaapi_vendor,
+            nvenc_available: $nvenc_available,
+            hw_accel_label: $hw_accel_label,
             vaapi_device: $vaapi_device,
             cpu_cores: $cpu_cores,
             started_at: $started_at,
@@ -179,29 +296,39 @@ register_tmp() {
 
 get_file_size() {
     local file="$1"
-    if stat -c '%s' "$file" >/dev/null 2>&1; then
-        stat -c '%s' "$file"
+    if stat -c '%s' -- "$file" >/dev/null 2>&1; then
+        stat -c '%s' -- "$file"
     else
-        stat -f '%z' "$file"
+        stat -f '%z' -- "$file"
     fi
 }
 
 get_file_mtime() {
     local file="$1"
-    if stat -c '%Y' "$file" >/dev/null 2>&1; then
-        stat -c '%Y' "$file"
+    if stat -c '%Y' -- "$file" >/dev/null 2>&1; then
+        stat -c '%Y' -- "$file"
     else
-        stat -f '%m' "$file"
+        stat -f '%m' -- "$file"
     fi
 }
 
 get_file_sig() {
     local file="$1"
-    if stat -c '%i:%s:%Y' "$file" >/dev/null 2>&1; then
-        stat -c '%i:%s:%Y' "$file"
+    if stat -c '%i:%s:%Y' -- "$file" >/dev/null 2>&1; then
+        stat -c '%i:%s:%Y' -- "$file"
     else
-        stat -f '%i:%z:%m' "$file"
+        stat -f '%i:%z:%m' -- "$file"
     fi
+}
+
+sanitize_number() {
+    local raw="$1"
+    local cleaned
+    cleaned="$(printf '%s' "$raw" | tr -cd '0-9.-')"
+    case "$cleaned" in
+        ""|"-"|"."|"-.") printf '0' ;;
+        *) printf '%s' "$cleaned" ;;
+    esac
 }
 
 run_throttled() {
@@ -215,23 +342,17 @@ run_throttled() {
 }
 
 log_vaapi_driver_info() {
+    if [ "$NVENC_AVAILABLE" = "true" ]; then
+        log_msg "INFO" "NVIDIA NVENC h264_nvenc detected and ready (preset=${NVENC_PRESET})"
+    fi
+
     if [ "$VAAPI_AVAILABLE" != "true" ]; then
         return 0
     fi
-    if ! command -v vainfo >/dev/null 2>&1; then
-        return 0
-    fi
 
-    local vainfo_out driver_line
-    if command -v timeout >/dev/null 2>&1; then
-        vainfo_out="$(timeout 5 vainfo --display drm --device "$VAAPI_DEVICE" 2>&1 || true)"
-    else
-        vainfo_out="$(vainfo --display drm --device "$VAAPI_DEVICE" 2>&1 || true)"
-    fi
-
-    driver_line="$(printf '%s\n' "$vainfo_out" | grep -i "Driver version:" | head -n 1 | sed 's/^[[:space:]]*//')"
-    if [ -n "$driver_line" ]; then
-        log_msg "INFO" "VAAPI ${driver_line} (LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-auto})"
+    detect_vaapi_vendor
+    if [ -n "$VAAPI_DRIVER_LINE" ]; then
+        log_msg "INFO" "VAAPI [${VAAPI_VENDOR}] ${VAAPI_DRIVER_LINE} (LIBVA_DRIVER_NAME=${LIBVA_DRIVER_NAME:-auto})"
     fi
 }
 
@@ -282,7 +403,7 @@ run_ffmpeg_with_stall_watchdog() {
         else
             stalled_for=$(( stalled_for + 1 ))
             if [ "$stalled_for" -ge "$stall_secs" ]; then
-                log_msg "INFO" "VAAPI encoder unresponsive for ${stall_secs}s (pid=${ff_pid}) — aborting and moving to next strategy"
+                log_msg "INFO" "Hardware encoder unresponsive for ${stall_secs}s (pid=${ff_pid}) — aborting and moving to next strategy"
                 kill -TERM "$ff_pid" 2>/dev/null || true
                 sleep 2
                 if kill -0 "$ff_pid" 2>/dev/null; then
@@ -300,7 +421,7 @@ run_ffmpeg_with_stall_watchdog() {
     if [ "$rc" -ne 0 ] && [ -s "$err_file" ]; then
         local err_summary
         err_summary="$(tr '\n' ' ' < "$err_file" | sed 's/[[:space:]]\{1,\}/ /g' | cut -c1-240)"
-        log_msg "DEBUG" "VAAPI attempt exited rc=${rc} (harmless if moving to fallback strategy): ${err_summary}"
+        log_msg "DEBUG" "Hardware encode attempt exited rc=${rc} (harmless if moving to fallback strategy): ${err_summary}"
     fi
     rm -f "$prog_file" "$err_file"
     return "$rc"
@@ -327,7 +448,8 @@ append_with_lock() {
 record_processed_sig() {
     local rel_path="$1"
     local file_size="$2"
-    local sig="${rel_path}|${file_size}"
+    local file_mtime="${3:-0}"
+    local sig="${rel_path}|${file_size}|${file_mtime}"
     touch "$PROCESSED_LOG" 2>/dev/null || true
     if [ -f "$PROCESSED_LOG" ] && grep -Fxq -- "$sig" "$PROCESSED_LOG" 2>/dev/null; then
         return 0
@@ -338,7 +460,8 @@ record_processed_sig() {
 is_processed_sig() {
     local rel_path="$1"
     local file_size="$2"
-    local sig="${rel_path}|${file_size}"
+    local file_mtime="${3:-0}"
+    local sig="${rel_path}|${file_size}|${file_mtime}"
     [ -f "$PROCESSED_LOG" ] && grep -Fxq -- "$sig" "$PROCESSED_LOG" 2>/dev/null
 }
 
@@ -469,6 +592,10 @@ is_ignored_file() {
     local base
     base="$(basename "$filepath")"
 
+    case "$filepath" in
+        "${STATE_DIR}"|"${STATE_DIR}"/*|*/.svopt|*/.svopt/*|*/.svopt-remote-tmp|*/.svopt-remote-tmp/*) return 0 ;;
+    esac
+
     case "$base" in
         .*) return 0 ;;
         *.svopt.tmp|*.wpvo.tmp|*.part|*.tmp) return 0 ;;
@@ -536,11 +663,8 @@ has_wp_optimized_tag() {
 }
 
 normalize_rotation() {
-    local raw="$1"
-    if [ -z "$raw" ] || [ "$raw" = "null" ]; then
-        printf '0'
-        return 0
-    fi
+    local raw
+    raw="$(sanitize_number "$1")"
     # Round to int and normalize into [0, 360)
     local deg
     deg="$(awk -v r="$raw" 'BEGIN { d = int(r + (r >= 0 ? 0.5 : -0.5)); d = ((d % 360) + 360) % 360; print d }')"
@@ -589,13 +713,15 @@ extract_poster() {
         return 1
     fi
 
-    local dir base_poster tmp_poster seek_sec
-    dir="$(dirname "$poster_path")"
-    base_poster="$(basename "$poster_path")"
+    local dir base_poster tmp_poster seek_sec clean_dur clean_pct
+    dir="$(dirname -- "$poster_path")"
+    base_poster="$(basename -- "$poster_path")"
     tmp_poster="${dir}/.${base_poster}.svopt.tmp"
     register_tmp "$tmp_poster"
 
-    seek_sec="$(awk -v dur="$duration" -v pct="$CFG_POSTER_PERCENT" 'BEGIN {
+    clean_dur="$(sanitize_number "$duration")"
+    clean_pct="$(sanitize_number "$CFG_POSTER_PERCENT")"
+    seek_sec="$(awk -v dur="$clean_dur" -v pct="$clean_pct" 'BEGIN {
         if (dur <= 0) { print "0"; exit }
         s = dur * (pct / 100.0);
         if (s < 0) s = 0;
@@ -604,26 +730,26 @@ extract_poster() {
     }')"
 
     log_msg "DEBUG" "Extracting poster at ${seek_sec}s -> $poster_path"
-    if ! run_throttled ffmpeg -nostdin -y -v error -ss "$seek_sec" -i "$video_file" \
+    if ! run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe -ss "$seek_sec" -i "$video_file" \
         -vf "thumbnail=30" -frames:v 1 -q:v 3 -f image2 -vcodec mjpeg "$tmp_poster"; then
-        rm -f "$tmp_poster"
+        rm -f -- "$tmp_poster"
     fi
 
     # Fallback for ultra-short clips
     if [ ! -s "$tmp_poster" ]; then
-        if ! run_throttled ffmpeg -nostdin -y -v error -ss 0 -i "$video_file" \
+        if ! run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe -ss 0 -i "$video_file" \
             -frames:v 1 -q:v 3 -f image2 -vcodec mjpeg "$tmp_poster"; then
-            rm -f "$tmp_poster"
+            rm -f -- "$tmp_poster"
             return 1
         fi
     fi
 
     if [ -s "$tmp_poster" ]; then
-        mv -f "$tmp_poster" "$poster_path"
+        mv -f -- "$tmp_poster" "$poster_path"
         return 0
     fi
 
-    rm -f "$tmp_poster"
+    rm -f -- "$tmp_poster"
     return 1
 }
 
@@ -693,10 +819,11 @@ process_video() {
         return 0
     fi
 
-    local rel_path current_size
+    local rel_path current_size current_mtime
     rel_path="$(get_rel_path "$filepath")"
     current_size="$(get_file_size "$filepath" 2>/dev/null || echo 0)"
-    if [ "$force_sync" != "true" ] && [ "$current_size" -gt 0 ] 2>/dev/null && is_processed_sig "$rel_path" "$current_size"; then
+    current_mtime="$(get_file_mtime "$filepath" 2>/dev/null || echo 0)"
+    if [ "$force_sync" != "true" ] && [ "$current_size" -gt 0 ] 2>/dev/null && is_processed_sig "$rel_path" "$current_size" "$current_mtime"; then
         log_msg "DEBUG" "Already recorded in processed log, skipping: $rel_path ($current_size bytes)"
         return 0
     fi
@@ -714,14 +841,15 @@ process_video() {
     fi
 
     current_size="$(get_file_size "$filepath")"
+    current_mtime="$(get_file_mtime "$filepath" 2>/dev/null || echo 0)"
 
-    if [ "$force_sync" != "true" ] && is_processed_sig "$rel_path" "$current_size"; then
+    if [ "$force_sync" != "true" ] && is_processed_sig "$rel_path" "$current_size" "$current_mtime"; then
         log_msg "DEBUG" "Already recorded in processed log, skipping: $rel_path ($current_size bytes)"
         return 0
     fi
 
     local probe_json
-    probe_json="$(ffprobe -v quiet -print_format json -show_format -show_streams "$filepath" 2>/dev/null || true)"
+    probe_json="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_format -show_streams -- "$filepath" 2>/dev/null || true)"
     if [ -z "$probe_json" ]; then
         log_msg "WARN" "ffprobe failed for $filepath"
         return 1
@@ -729,15 +857,15 @@ process_video() {
 
     if has_wp_optimized_tag "$probe_json"; then
         log_msg "INFO" "Already tagged wp-optimized, recording signature and syncing metadata: $rel_path"
-        record_processed_sig "$rel_path" "$current_size"
+        record_processed_sig "$rel_path" "$current_size" "$current_mtime"
 
         local opt_v opt_w opt_h opt_dur opt_dir opt_base opt_no_ext opt_poster opt_poster_rel="" opt_mtime
-        opt_v="$(printf '%s' "$probe_json" | jq -c '[.streams[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
+        opt_v="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
         opt_w="$(printf '%s' "$opt_v" | jq -r '.width // 0' 2>/dev/null || echo 0)"
         opt_h="$(printf '%s' "$opt_v" | jq -r '.height // 0' 2>/dev/null || echo 0)"
         opt_dur="$(printf '%s' "$probe_json" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
-        opt_dir="$(dirname "$filepath")"
-        opt_base="$(basename "$filepath")"
+        opt_dir="$(dirname -- "$filepath")"
+        opt_base="$(basename -- "$filepath")"
         opt_no_ext="${opt_base%.*}"
         opt_poster="${opt_dir}/${opt_no_ext}-poster.jpg"
 
@@ -765,7 +893,7 @@ process_video() {
 
     # Extract first non-attached-pic video stream
     local v_stream
-    v_stream="$(printf '%s' "$probe_json" | jq -c '[.streams[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
+    v_stream="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
     if [ -z "$v_stream" ]; then
         log_msg "WARN" "No video stream found in $filepath"
         return 0
@@ -796,7 +924,7 @@ process_video() {
 
     # First audio stream
     local a_stream has_audio a_codec a_channels a_sample_rate
-    a_stream="$(printf '%s' "$probe_json" | jq -c '[.streams[] | select(.codec_type=="audio")][0] // empty')"
+    a_stream="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="audio")][0] // empty')"
     has_audio="false"
     a_codec=""
     a_channels="0"
@@ -809,8 +937,8 @@ process_video() {
     fi
 
     local dir base ext base_no_ext
-    dir="$(dirname "$filepath")"
-    base="$(basename "$filepath")"
+    dir="$(dirname -- "$filepath")"
+    base="$(basename -- "$filepath")"
     ext="$(to_lower "${base##*.}")"
     base_no_ext="${base%.*}"
 
@@ -861,15 +989,15 @@ process_video() {
     local target_file target_base target_rel_path
     if [ "$ext" = "mp4" ]; then
         target_file="$filepath"
-        target_base="$(basename "$target_file")"
+        target_base="$(basename -- "$target_file")"
         target_rel_path="$(get_rel_path "$target_file")"
     else
         target_file="${dir}/${base_no_ext}.mp4"
-        target_base="$(basename "$target_file")"
+        target_base="$(basename -- "$target_file")"
         target_rel_path="$(get_rel_path "$target_file")"
         if [ -f "$target_file" ]; then
             local target_probe
-            target_probe="$(ffprobe -v quiet -print_format json -show_format -show_streams "$target_file" 2>/dev/null || true)"
+            target_probe="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_format -show_streams -- "$target_file" 2>/dev/null || true)"
             if [ -n "$target_probe" ] && has_wp_optimized_tag "$target_probe"; then
                 log_msg "INFO" "Target MP4 already exists and is optimized, syncing source $rel_path -> $target_rel_path"
                 local tgt_v tgt_w tgt_h tgt_dur tgt_size tgt_mtime
@@ -888,8 +1016,8 @@ process_video() {
                     fi
                 fi
 
-                record_processed_sig "$target_rel_path" "$tgt_size"
-                record_processed_sig "$rel_path" "$current_size"
+                record_processed_sig "$target_rel_path" "$tgt_size" "$tgt_mtime"
+                record_processed_sig "$rel_path" "$current_size" "$current_mtime"
                 enqueue_job "$target_rel_path" "$poster_rel_path" "transcoded" "h264" "$tgt_size" "$tgt_mtime" "$tgt_w" "$tgt_h" "$tgt_dur" "$current_size" "$rel_path" "$v_codec"
                 LAST_COMPLETED_FILE="$target_rel_path"
                 LAST_COMPLETED_STATUS="transcoded"
@@ -932,7 +1060,9 @@ process_video() {
 
     if [ "$fast_path_ok" = "true" ]; then
         log_msg "INFO" "Fast-path approved (already compliant): $target_rel_path"
-        record_processed_sig "$target_rel_path" "$current_size"
+        local cur_mtime
+        cur_mtime="$(get_file_mtime "$target_file")"
+        record_processed_sig "$target_rel_path" "$current_size" "$cur_mtime"
         if [ "$CFG_GENERATE_POSTER" = "true" ]; then
             if [ -f "$poster_path" ] && [ -s "$poster_path" ]; then
                 poster_rel_path="$(get_rel_path "$poster_path")"
@@ -940,8 +1070,6 @@ process_video() {
                 poster_rel_path="$(get_rel_path "$poster_path")"
             fi
         fi
-        local cur_mtime
-        cur_mtime="$(get_file_mtime "$target_file")"
         enqueue_job "$target_rel_path" "$poster_rel_path" "fast_path" "h264" "$current_size" "$cur_mtime" "$v_width" "$v_height" "$duration" "$current_size" "$target_rel_path" "$v_codec"
         LAST_COMPLETED_FILE="$target_rel_path"
         LAST_COMPLETED_STATUS="fast_path"
@@ -958,7 +1086,7 @@ process_video() {
     # Transcode using atomic hidden temporary file
     local tmp_out="${dir}/.${target_base}.svopt.tmp"
     register_tmp "$tmp_out"
-    rm -f "$tmp_out"
+    rm -f -- "$tmp_out"
 
     local -a common_out_args=(
         "-map" "0:v:0"
@@ -973,7 +1101,7 @@ process_video() {
         "-f" "mp4"
     )
 
-    local -a input_args=()
+    local -a input_args=("-protocol_whitelist" "file,pipe")
     if [ "$use_noautorotate" = "true" ]; then
         input_args+=("-noautorotate")
         if ffmpeg_supports_display_rotation; then
@@ -1001,6 +1129,14 @@ process_video() {
     fi
     buf_size=$(( max_rate * 2 ))
     vaapi_avg_rate=$(( max_rate * 75 / 100 ))
+    local out_pixels res_avg_rate
+    out_pixels=$(( out_w * out_h ))
+    if [ "$out_pixels" -gt 0 ] 2>/dev/null && [ "$out_pixels" -lt 2073600 ]; then
+        res_avg_rate="$(awk -v avg="$vaapi_avg_rate" -v px="$out_pixels" 'BEGIN { printf "%.0f", avg * sqrt(px / 2073600.0) }')"
+        if [ "$res_avg_rate" -gt 0 ] 2>/dev/null && [ "$res_avg_rate" -lt "$vaapi_avg_rate" ] 2>/dev/null; then
+            vaapi_avg_rate="$res_avg_rate"
+        fi
+    fi
     if [ "$bit_rate" -gt 0 ] 2>/dev/null && [ "$bit_rate" -lt "$vaapi_avg_rate" ] 2>/dev/null; then
         vaapi_avg_rate="$bit_rate"
     fi
@@ -1008,10 +1144,37 @@ process_video() {
         vaapi_avg_rate=500000
     fi
 
-    # Primary: Intel VAAPI hardware acceleration (full GPU decode+scale+encode with sw-decode & i965 fallbacks)
-    if [ "$ENABLE_VAAPI" = "true" ] && [ "$CFG_PREFER_VAAPI" = "true" ] && [ -r "$VAAPI_DEVICE" ] && [ -w "$VAAPI_DEVICE" ]; then
+    detect_vaapi_available
+    detect_nvenc_available
+    compute_hw_accel_label
+
+    # Tier 0: NVIDIA NVENC hardware acceleration (CUDA/NVENC when GPU & driver are exposed)
+    if [ "$NVENC_AVAILABLE" = "true" ] && [ "$CFG_PREFER_VAAPI" = "true" ]; then
+        local nvenc_vf="scale=${out_w}:${out_h}:flags=lanczos,format=yuv420p"
+        log_msg "INFO" "Transcoding with h264_nvenc (preset=${NVENC_PRESET}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps)"
+        write_status "processing" "$rel_path" "h264_nvenc"
+
+        if run_ffmpeg_with_stall_watchdog "" "$VAAPI_STALL_SECONDS" -nostdin -y -v error \
+            "${input_args[@]}" \
+            -vf "$nvenc_vf" \
+            -c:v h264_nvenc -preset "$NVENC_PRESET" -rc vbr -cq "$CFG_VAAPI_QP" -b:v "$vaapi_avg_rate" -maxrate "$max_rate" -bufsize "$buf_size" -pix_fmt yuv420p -profile:v high -level:v 4.1 \
+            "${audio_args[@]}" \
+            "${common_out_args[@]}" \
+            "$tmp_out" && [ -s "$tmp_out" ]; then
+            transcode_ok="true"
+            encoded_codec="h264_nvenc"
+        else
+            rm -f "$tmp_out"
+            log_msg "INFO" "NVENC unavailable for ${rel_path} — moving to next strategy: VAAPI / CPU libx264"
+        fi
+    fi
+
+    # Tier 1: Intel / AMD VAAPI hardware acceleration (full GPU decode+scale+encode with sw-decode fallback)
+    if [ "$transcode_ok" != "true" ] && [ "$VAAPI_AVAILABLE" = "true" ] && [ "$CFG_PREFER_VAAPI" = "true" ]; then
         local -a vaapi_drivers=()
         if [ -n "${LIBVA_DRIVER_NAME:-}" ]; then
+            vaapi_drivers=("")
+        elif [ "$VAAPI_VENDOR" = "amd" ]; then
             vaapi_drivers=("")
         elif [ "$VAAPI_DRIVER_MODE" = "i965" ]; then
             vaapi_drivers=("i965")
@@ -1047,7 +1210,7 @@ process_video() {
                     vaapi_vf="format=nv12,hwupload,scale_vaapi=w=${out_w}:h=${out_h}:format=nv12:out_color_matrix=bt709:out_range=tv"
                 fi
 
-                log_msg "INFO" "Transcoding with h264_vaapi ($VAAPI_DEVICE, driver=${driver_label}, decode=${dec_mode}): $rel_path -> $target_rel_path (${out_w}x${out_h}, cap ${max_rate} bps)"
+                log_msg "INFO" "Transcoding with h264_vaapi ($VAAPI_DEVICE, driver=${driver_label}, decode=${dec_mode}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps)"
                 write_status "processing" "$rel_path" "h264_vaapi"
 
                 # Tier 1: VBR (target bitrate + maxrate ceiling)
@@ -1088,7 +1251,7 @@ process_video() {
                         VAAPI_DRIVER_MODE="${drv:-default}"
                         VAAPI_RC_MODE="CQP"
                         local cqp_br cqp_limit retry_qp
-                        cqp_br="$(ffprobe -v quiet -print_format json -show_streams "$tmp_out" 2>/dev/null | jq -r '[.streams[] | select(.codec_type=="video")][0].bit_rate // 0' 2>/dev/null || echo 0)"
+                        cqp_br="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_streams -- "$tmp_out" 2>/dev/null | jq -r '[.streams[] | select(.codec_type=="video")][0].bit_rate // 0' 2>/dev/null || echo 0)"
                         cqp_limit=$(( max_rate * 115 / 100 ))
                         if [ "$cqp_br" -gt 0 ] 2>/dev/null && [ "$cqp_br" -gt "$cqp_limit" ] 2>/dev/null; then
                             retry_qp=$(( CFG_VAAPI_QP + 4 ))
@@ -1097,7 +1260,7 @@ process_video() {
                             fi
                             if [ "$retry_qp" -gt "$CFG_VAAPI_QP" ] 2>/dev/null; then
                                 log_msg "INFO" "VAAPI CQP output (${cqp_br} bps) exceeded cap (${max_rate} bps) — moving to next strategy: CQP at qp=${retry_qp}"
-                                rm -f "$tmp_out"
+                                rm -f -- "$tmp_out"
                                 if run_ffmpeg_with_stall_watchdog "$drv" "$VAAPI_STALL_SECONDS" -nostdin -y -v error \
                                     "${vaapi_in_args[@]}" \
                                     -vf "$vaapi_vf" \
@@ -1105,7 +1268,7 @@ process_video() {
                                     "${audio_args[@]}" \
                                     "${common_out_args[@]}" \
                                     "$tmp_out" && [ -s "$tmp_out" ]; then
-                                    cqp_br="$(ffprobe -v quiet -print_format json -show_streams "$tmp_out" 2>/dev/null | jq -r '[.streams[] | select(.codec_type=="video")][0].bit_rate // 0' 2>/dev/null || echo 0)"
+                                    cqp_br="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_streams -- "$tmp_out" 2>/dev/null | jq -r '[.streams[] | select(.codec_type=="video")][0].bit_rate // 0' 2>/dev/null || echo 0)"
                                     if [ "$cqp_br" -le "$cqp_limit" ] 2>/dev/null || [ "$cqp_br" -eq 0 ] 2>/dev/null; then
                                         transcode_ok="true"
                                         encoded_codec="h264_vaapi"
@@ -1144,7 +1307,7 @@ process_video() {
             fi
 
             VAAPI_RC_MODE=""
-            if [ -z "$drv" ] && [ -z "${LIBVA_DRIVER_NAME:-}" ]; then
+            if [ -z "$drv" ] && [ -z "${LIBVA_DRIVER_NAME:-}" ] && [ "$VAAPI_VENDOR" != "amd" ]; then
                 log_msg "INFO" "VAAPI driver=${driver_label} unavailable for ${rel_path} — moving to next strategy: LIBVA_DRIVER_NAME=i965"
             else
                 log_msg "INFO" "VAAPI unavailable for ${rel_path} (driver=${driver_label}) — moving to next strategy: libx264 CPU encoder"
@@ -1197,9 +1360,9 @@ process_video() {
                 poster_rel_path="$(get_rel_path "$poster_path")"
             fi
         fi
-        record_processed_sig "$target_rel_path" "$current_size"
         local cur_mtime
         cur_mtime="$(get_file_mtime "$target_file")"
+        record_processed_sig "$target_rel_path" "$current_size" "$cur_mtime"
         enqueue_job "$target_rel_path" "$poster_rel_path" "fast_path" "h264" "$current_size" "$cur_mtime" "$v_width" "$v_height" "$duration" "$current_size" "$target_rel_path" "$v_codec"
         LAST_COMPLETED_FILE="$target_rel_path"
         LAST_COMPLETED_STATUS="fast_path"
@@ -1217,8 +1380,8 @@ process_video() {
     if [ "$video_stream_compatible" = "true" ] && [ "$format_compatible" != "true" ] && [ "$new_size" -ge "$current_size" ] 2>/dev/null; then
         local tmp_remux="${tmp_out}.remux"
         register_tmp "$tmp_remux"
-        rm -f "$tmp_remux"
-        if run_throttled ffmpeg -nostdin -y -v error \
+        rm -f -- "$tmp_remux"
+        if run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe \
             -i "$filepath" \
             -map 0:v:0 -c:v copy \
             "${audio_args[@]}" \
@@ -1227,21 +1390,21 @@ process_video() {
             local remux_size
             remux_size="$(get_file_size "$tmp_remux")"
             if [ "$remux_size" -lt "$new_size" ] 2>/dev/null; then
-                mv -f "$tmp_remux" "$tmp_out"
+                mv -f -- "$tmp_remux" "$tmp_out"
                 new_size="$remux_size"
                 encoded_codec="h264_copy"
                 log_msg "INFO" "Using lossless H.264 remux ($target_rel_path: ${remux_size} bytes vs larger re-encode)"
             else
-                rm -f "$tmp_remux"
+                rm -f -- "$tmp_remux"
             fi
         else
-            rm -f "$tmp_remux"
+            rm -f -- "$tmp_remux"
         fi
     fi
 
     # Re-probe and extract poster from staged output before the atomic swap so the queue job is ready immediately
     local final_probe final_w final_h final_dur
-    final_probe="$(ffprobe -v quiet -print_format json -show_format -show_streams "$tmp_out" 2>/dev/null || true)"
+    final_probe="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_format -show_streams -- "$tmp_out" 2>/dev/null || true)"
     final_w="$(printf '%s' "$final_probe" | jq -r '[.streams[] | select(.codec_type=="video")][0].width // 0' 2>/dev/null || echo "$eff_w")"
     final_h="$(printf '%s' "$final_probe" | jq -r '[.streams[] | select(.codec_type=="video")][0].height // 0' 2>/dev/null || echo "$eff_h")"
     final_dur="$(printf '%s' "$final_probe" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo "$duration")"
@@ -1253,15 +1416,15 @@ process_video() {
     fi
 
     # Update timestamp before atomic move and record ONLY the final optimized size
-    touch "$tmp_out"
+    touch -- "$tmp_out"
     new_size="$(get_file_size "$tmp_out")"
     new_mtime="$(get_file_mtime "$tmp_out")"
-    record_processed_sig "$target_rel_path" "$new_size"
+    record_processed_sig "$target_rel_path" "$new_size" "$new_mtime"
     if [ "$target_rel_path" != "$rel_path" ]; then
-        record_processed_sig "$rel_path" "$current_size"
+        record_processed_sig "$rel_path" "$current_size" "$current_mtime"
     fi
 
-    mv -f "$tmp_out" "$target_file"
+    mv -f -- "$tmp_out" "$target_file"
 
     enqueue_job "$target_rel_path" "$poster_rel_path" "transcoded" "$encoded_codec" "$new_size" "$new_mtime" "$final_w" "$final_h" "$final_dur" "$current_size" "$rel_path" "$v_codec"
     LAST_COMPLETED_FILE="$target_rel_path"
@@ -1277,6 +1440,56 @@ process_video() {
     return 0
 }
 
+migrate_legacy_state_files() {
+    mkdir -p -- "$STATE_DIR" 2>/dev/null || true
+
+    local legacy_processed="${UPLOADS_DIR}/.sidecar-video-optimizer-processed.log"
+    if [ -f "$legacy_processed" ]; then
+        if [ ! -f "$PROCESSED_LOG" ]; then
+            if mv -f -- "$legacy_processed" "$PROCESSED_LOG"; then
+                log_msg "INFO" "Migrated legacy processed log to $PROCESSED_LOG"
+            fi
+        else
+            rm -f -- "$legacy_processed"
+        fi
+    fi
+
+    local legacy_queue="${UPLOADS_DIR}/.sidecar-video-optimizer.queue"
+    if [ -f "$legacy_queue" ]; then
+        if [ ! -f "$QUEUE_FILE" ]; then
+            if mv -f -- "$legacy_queue" "$QUEUE_FILE"; then
+                log_msg "INFO" "Migrated legacy sync queue to $QUEUE_FILE"
+            fi
+        else
+            if [ -s "$legacy_queue" ]; then
+                cat -- "$legacy_queue" >> "$QUEUE_FILE"
+            fi
+            rm -f -- "$legacy_queue"
+        fi
+    fi
+
+    local legacy_processing="${UPLOADS_DIR}/.sidecar-video-optimizer.queue.processing"
+    local target_processing="${STATE_DIR}/queue.processing"
+    if [ -f "$legacy_processing" ]; then
+        if [ ! -f "$target_processing" ]; then
+            mv -f -- "$legacy_processing" "$target_processing" || true
+        else
+            rm -f -- "$legacy_processing"
+        fi
+    fi
+
+    local legacy_file
+    for legacy_file in \
+        "${UPLOADS_DIR}/.sidecar-video-optimizer-config.json" \
+        "${UPLOADS_DIR}/.sidecar-video-optimizer-status.json" \
+        "${UPLOADS_DIR}/.sidecar-video-optimizer.scan" \
+        "${UPLOADS_DIR}/.sidecar-video-optimizer-config.json.tmp" \
+        "${UPLOADS_DIR}/.sidecar-video-optimizer.queue.tmp" \
+        "${UPLOADS_DIR}/.sidecar-video-optimizer.scan.tmp"; do
+        [ -e "$legacy_file" ] && rm -f -- "$legacy_file"
+    done
+}
+
 scan_existing_videos() {
     log_msg "INFO" "Scanning existing files in $UPLOADS_DIR..."
     load_config
@@ -1284,7 +1497,7 @@ scan_existing_videos() {
     while IFS= read -r -d '' file; do
         is_supported_video "$file" || continue
         process_video "$file" || log_msg "WARN" "Failed processing existing file: $file"
-    done < <(find "$UPLOADS_DIR" -type f -print0 2>/dev/null)
+    done < <(find "$UPLOADS_DIR" -path "${UPLOADS_DIR}/.svopt" -prune -o -type f -print0 2>/dev/null)
 }
 
 handle_scan_trigger() {
@@ -1350,12 +1563,14 @@ main() {
             log_msg "ERROR" "Usage: $0 --process-once [--force-sync] <filepath>"
             exit 1
         fi
+        mkdir -p -- "$STATE_DIR" 2>/dev/null || true
         process_video "$target_arg" "$force_flag"
         exit $?
     fi
 
     if [ "${1:-}" = "--process-scan-trigger" ]; then
         WATCHER_STARTED_AT="$(date +%s)"
+        migrate_legacy_state_files
         detect_vaapi_available
         load_config
         if [ -f "$SCAN_TRIGGER_FILE" ]; then
@@ -1375,11 +1590,14 @@ main() {
     fi
 
     WATCHER_STARTED_AT="$(date +%s)"
+    migrate_legacy_state_files
     detect_vaapi_available
+    detect_nvenc_available
+    compute_hw_accel_label
     load_config
     cleanup_orphaned_tmp_files
 
-    log_msg "INFO" "Starting sidecar-video-optimizer watcher on $UPLOADS_DIR (VAAPI=$ENABLE_VAAPI device=$VAAPI_DEVICE nice=$NICE_LEVEL cores=${CPU_CORES:-all})"
+    log_msg "INFO" "Starting sidecar-video-optimizer watcher on $UPLOADS_DIR (HW=${HW_ACCEL_LABEL} VAAPI=$ENABLE_VAAPI device=$VAAPI_DEVICE NVENC=$ENABLE_NVENC nice=$NICE_LEVEL cores=${CPU_CORES:-all})"
     log_vaapi_driver_info
 
     if [ "$CFG_ENABLED" != "true" ]; then
@@ -1425,6 +1643,9 @@ main() {
                     write_status "idle" "" ""
                 fi
             else
+                case "$event_file" in
+                    "${STATE_DIR}"/*|*/.svopt/*) continue ;;
+                esac
                 process_video "$event_file" || log_msg "WARN" "Error processing $event_file"
             fi
         elif [ "$read_rc" -gt 128 ]; then

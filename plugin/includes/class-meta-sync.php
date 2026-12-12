@@ -1,6 +1,6 @@
 <?php
 /**
- * Metadata sync: processes .sidecar-video-optimizer.queue, updates attachment metadata, cache-busting, and post content.
+ * Metadata sync: processes .svopt/queue, updates attachment metadata, cache-busting, and post content.
  *
  * @package SidecarVideoOptimizer
  */
@@ -29,12 +29,21 @@ class SVOPT_Meta_Sync {
 	private $poster_manager;
 
 	/**
+	 * Optional remote job queue instance.
+	 *
+	 * @var SVOPT_Job_Queue|null
+	 */
+	private $job_queue;
+
+	/**
 	 * Constructor.
 	 *
 	 * @param SVOPT_Poster_Manager $poster_manager Poster manager instance.
+	 * @param SVOPT_Job_Queue|null $job_queue      Optional job queue instance.
 	 */
-	public function __construct( SVOPT_Poster_Manager $poster_manager ) {
+	public function __construct( SVOPT_Poster_Manager $poster_manager, $job_queue = null ) {
 		$this->poster_manager = $poster_manager;
+		$this->job_queue      = $job_queue instanceof SVOPT_Job_Queue ? $job_queue : null;
 	}
 
 	/**
@@ -59,16 +68,88 @@ class SVOPT_Meta_Sync {
 		if ( '' !== $rel_path ) {
 			wp_cache_delete( md5( $rel_path ), self::CACHE_GROUP );
 		}
+		if ( $this->job_queue ) {
+			$this->job_queue->delete_jobs_for_attachment( (int) $attachment_id );
+		}
 		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
 		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
 	}
 
 	/**
-	 * Scheduled WP-Cron entrypoint: import finished sidecar jobs and recover stale pending uploads.
+	 * Scheduled WP-Cron entrypoint: import finished sidecar jobs, recover stale uploads, and prune temporary data.
 	 */
 	public function run_scheduled_sync() {
 		$this->process_queue();
 		$this->maybe_requeue_stale_pending_videos();
+
+		if ( ! get_transient( 'svopt_housekeeping_lock' ) ) {
+			set_transient( 'svopt_housekeeping_lock', 1, HOUR_IN_SECONDS );
+			$this->cleanup_stale_remote_tmp_dirs( 7200 );
+			if ( $this->job_queue ) {
+				$this->job_queue->prune_old_completed_jobs( 30 );
+			}
+		}
+	}
+
+	/**
+	 * Delete orphaned remote staging subdirectories (.svopt/remote-tmp/job-* and legacy .svopt-remote-tmp/job-*) older than max_age_sec.
+	 *
+	 * @param int $max_age_sec Minimum inactivity age in seconds before removal (default 2 hours).
+	 * @return int Number of directories deleted.
+	 */
+	public function cleanup_stale_remote_tmp_dirs( $max_age_sec = 7200 ) {
+		$paths     = svopt_get_upload_paths();
+		$tmp_roots = array_unique(
+			array(
+				$paths['remote_tmp_dir'],
+				$paths['basedir'] . '/.svopt-remote-tmp',
+			)
+		);
+
+		$fs = svopt_get_filesystem();
+		if ( ! $fs ) {
+			return 0;
+		}
+
+		$max_age_sec = max( 300, (int) $max_age_sec );
+		$now         = time();
+		$removed     = 0;
+
+		foreach ( $tmp_roots as $tmp_root ) {
+			if ( ! is_dir( $tmp_root ) ) {
+				continue;
+			}
+
+			$dirs = glob( $tmp_root . '/job-*', GLOB_ONLYDIR );
+			if ( ! is_array( $dirs ) || empty( $dirs ) ) {
+				continue;
+			}
+
+			foreach ( $dirs as $dir ) {
+				if ( ! is_dir( $dir ) ) {
+					continue;
+				}
+
+				$latest_mtime = (int) filemtime( $dir );
+				$children     = glob( $dir . '/*' );
+				if ( is_array( $children ) ) {
+					foreach ( $children as $child ) {
+						$child_mtime = (int) filemtime( $child );
+						if ( $child_mtime > $latest_mtime ) {
+							$latest_mtime = $child_mtime;
+						}
+					}
+				}
+
+				if ( $latest_mtime > 0 && ( $now - $latest_mtime ) >= $max_age_sec ) {
+					if ( $fs->delete( $dir, true ) ) {
+						$removed++;
+					}
+				}
+			}
+		}
+
+		return $removed;
 	}
 
 	/**
@@ -197,7 +278,7 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Ensure rendered <video> tags in post content carry cache-busting ?v=, poster, and preload="metadata".
+	 * Ensure rendered <video> tags in post content carry cache-busting ?v=, poster, and Core Web Vitals preload/playsinline attributes.
 	 *
 	 * @param string $content Post content HTML.
 	 * @return string
@@ -211,15 +292,17 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Enhance <video> and <source> tags on render with versioned src, poster, and preload="metadata" defaults.
+	 * Enhance <video> and <source> tags on render with versioned src, poster, and preload/playsinline defaults.
 	 *
 	 * @param string $html                HTML fragment or post content.
 	 * @param int    $known_attachment_id Known video attachment ID (0 to resolve from URL).
 	 * @return string
 	 */
 	private function enhance_video_markup( $html, $known_attachment_id = 0 ) {
-		$paths   = svopt_get_upload_paths();
-		$baseurl = $paths['baseurl'];
+		$paths            = svopt_get_upload_paths();
+		$baseurl          = $paths['baseurl'];
+		$settings         = svopt_get_settings();
+		$optimize_preload = ! empty( $settings['optimize_video_preload'] );
 
 		if ( class_exists( 'WP_HTML_Tag_Processor' ) ) {
 			$processor = new WP_HTML_Tag_Processor( $html );
@@ -259,8 +342,23 @@ class SVOPT_Meta_Sync {
 						}
 					}
 
+					$has_poster       = is_string( $processor->get_attribute( 'poster' ) ) && '' !== trim( (string) $processor->get_attribute( 'poster' ) );
+					$has_autoplay     = null !== $processor->get_attribute( 'autoplay' );
 					$existing_preload = $processor->get_attribute( 'preload' );
-					if ( null === $existing_preload || '' === $existing_preload ) {
+
+					if ( $optimize_preload ) {
+						if ( $has_poster && ! $has_autoplay ) {
+							if ( null === $existing_preload || '' === $existing_preload || 'metadata' === strtolower( trim( (string) $existing_preload ) ) ) {
+								$processor->set_attribute( 'preload', 'none' );
+							}
+						} elseif ( null === $existing_preload || '' === $existing_preload ) {
+							$processor->set_attribute( 'preload', 'metadata' );
+						}
+
+						if ( null === $processor->get_attribute( 'playsinline' ) ) {
+							$processor->set_attribute( 'playsinline', true );
+						}
+					} elseif ( null === $existing_preload || '' === $existing_preload ) {
 						$processor->set_attribute( 'preload', 'metadata' );
 					}
 				} elseif ( 'SOURCE' === $tag ) {
@@ -292,7 +390,7 @@ class SVOPT_Meta_Sync {
 
 		$html = (string) preg_replace_callback(
 			'/<video\b([^>]*)>/i',
-			function ( $matches ) use ( $baseurl, $known_attachment_id ) {
+			function ( $matches ) use ( $baseurl, $known_attachment_id, $optimize_preload ) {
 				$attrs = $matches[1];
 				if ( preg_match( '/\bsrc\s*=\s*(["\'])([^"\']+)\1/i', $attrs, $src_match ) ) {
 					$raw_url   = html_entity_decode( $src_match[2], ENT_QUOTES, 'UTF-8' );
@@ -309,12 +407,12 @@ class SVOPT_Meta_Sync {
 					$versioned_url = $this->get_versioned_video_url( $attachment_id, $raw_url );
 					$poster_url    = $this->get_poster_url_for_video( $attachment_id );
 
-					return $this->rebuild_video_open_tag( $attrs, $versioned_url, $poster_url );
+					return $this->rebuild_video_open_tag( $attrs, $versioned_url, $poster_url, $optimize_preload );
 				}
 
 				if ( $known_attachment_id > 0 ) {
 					$poster_url = $this->get_poster_url_for_video( $known_attachment_id );
-					return $this->rebuild_video_open_tag( $attrs, '', $poster_url );
+					return $this->rebuild_video_open_tag( $attrs, '', $poster_url, $optimize_preload );
 				}
 
 				return $matches[0];
@@ -347,9 +445,11 @@ class SVOPT_Meta_Sync {
 				}
 
 				$escaped_src = esc_url( add_query_arg( 'v', rawurlencode( $ver ), remove_query_arg( 'v', $raw_url ) ) );
-				$attrs       = (string) preg_replace(
+				$attrs       = (string) preg_replace_callback(
 					'/(\bsrc\s*=\s*)(["\'])([^"\']+)\2/i',
-					'$1$2' . $escaped_src . '$2',
+					function ( $m ) use ( $escaped_src ) {
+						return $m[1] . $m[2] . $escaped_src . $m[2];
+					},
 					$attrs,
 					1
 				);
@@ -361,7 +461,7 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Process pending jobs in .sidecar-video-optimizer.queue atomically via WP_Filesystem.
+	 * Process pending jobs in .svopt/queue atomically via WP_Filesystem.
 	 *
 	 * @return array<string, int> Summary counts (processed, retried, dropped).
 	 */
@@ -462,8 +562,9 @@ class SVOPT_Meta_Sync {
 	 * @param array<int, string>    $lines JSONL strings.
 	 */
 	private function requeue_lines( WP_Filesystem_Base $fs, $paths, $lines ) {
+		svopt_ensure_state_dir();
 		$queue_file = $paths['queue_file'];
-		$tmp_file   = $paths['basedir'] . '/.sidecar-video-optimizer.queue.tmp';
+		$tmp_file   = $paths['state_dir'] . '/queue.tmp';
 
 		$existing = '';
 		if ( file_exists( $queue_file ) && wp_filesize( $queue_file ) > 0 ) {
@@ -487,13 +588,12 @@ class SVOPT_Meta_Sync {
 	 * @param array<string, mixed> $job Decoded queue job payload.
 	 * @return bool True if synced (or permanently invalid), false if attachment not yet in DB and should retry.
 	 */
-	private function sync_single_job( $job ) {
-		$paths           = svopt_get_upload_paths();
+	public function sync_single_job( $job ) {
 		$rel_path        = ltrim( str_replace( '\\', '/', (string) $job['rel_path'] ), '/' );
 		$source_rel_path = ! empty( $job['source_rel_path'] ) ? ltrim( str_replace( '\\', '/', (string) $job['source_rel_path'] ), '/' ) : '';
-		$abs_path        = $paths['basedir'] . '/' . $rel_path;
+		$abs_path        = svopt_resolve_upload_path( $rel_path, true );
 
-		if ( ! file_exists( $abs_path ) ) {
+		if ( '' === $abs_path ) {
 			return true;
 		}
 
@@ -571,6 +671,7 @@ class SVOPT_Meta_Sync {
 		update_post_meta( $attachment_id, '_svopt_opt_ver', $ver );
 		delete_post_meta( $attachment_id, '_svopt_requeue_attempts' );
 		delete_post_meta( $attachment_id, '_svopt_last_requeue_at' );
+		delete_post_meta( $attachment_id, '_svopt_last_error' );
 		update_post_meta( $attachment_id, '_svopt_opt_status', isset( $job['status'] ) ? sanitize_text_field( (string) $job['status'] ) : 'transcoded' );
 		update_post_meta( $attachment_id, '_svopt_opt_codec', isset( $job['codec'] ) ? sanitize_text_field( (string) $job['codec'] ) : 'h264' );
 		if ( ! empty( $job['source_codec'] ) ) {
@@ -595,8 +696,8 @@ class SVOPT_Meta_Sync {
 
 		// Clean up superseded raw source file (e.g., .mov) only after attachment migration and MP4 verification succeed.
 		if ( $migrated_from_source ) {
-			$source_abs_path = $paths['basedir'] . '/' . $source_rel_path;
-			if ( $source_abs_path !== $abs_path && file_exists( $source_abs_path ) && file_exists( $abs_path ) ) {
+			$source_abs_path = svopt_resolve_upload_path( $source_rel_path, true );
+			if ( '' !== $source_abs_path && $source_abs_path !== $abs_path && file_exists( $abs_path ) ) {
 				wp_delete_file( $source_abs_path );
 			}
 		}
@@ -684,25 +785,68 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Fallback for WP 6.0-6.1: rebuild a <video ...> opening tag preserving explicit preload/poster attributes.
+	 * Fallback for WP 6.0-6.1: rebuild a <video ...> opening tag with versioned URL, poster, preload, and playsinline.
 	 *
-	 * @param string $attrs         Existing attributes string inside <video ...>.
-	 * @param string $versioned_url Target src URL with ?v=.
-	 * @param string $poster_url    Poster URL or empty string.
+	 * @param string $attrs            Existing attributes string inside <video ...>.
+	 * @param string $versioned_url    Target src URL with ?v=.
+	 * @param string $poster_url       Poster URL or empty string.
+	 * @param bool   $optimize_preload Whether Core Web Vitals preload/playsinline optimization is active.
 	 * @return string
 	 */
-	private function rebuild_video_open_tag( $attrs, $versioned_url, $poster_url ) {
+	private function rebuild_video_open_tag( $attrs, $versioned_url, $poster_url, $optimize_preload = true ) {
 		if ( '' !== $versioned_url && preg_match( '/\bsrc\s*=\s*(["\'])([^"\']+)\1/i', $attrs ) ) {
 			$escaped_src = esc_url( $versioned_url );
-			$attrs       = (string) preg_replace(
+			$attrs       = (string) preg_replace_callback(
 				'/(\bsrc\s*=\s*)(["\'])([^"\']+)\2/i',
-				'$1$2' . $escaped_src . '$2',
+				function ( $m ) use ( $escaped_src ) {
+					return $m[1] . $m[2] . $escaped_src . $m[2];
+				},
 				$attrs,
 				1
 			);
 		}
 
-		if ( preg_match( '/\bpreload\s*=\s*(["\'])([^"\']*)\1/i', $attrs, $preload_match ) ) {
+		if ( '' !== $poster_url ) {
+			$escaped_poster = esc_url( $poster_url );
+			if ( preg_match( '/\bposter\s*=\s*(["\'])([^"\']*)\1/i', $attrs, $poster_match ) ) {
+				if ( '' === trim( $poster_match[2] ) ) {
+					$attrs = (string) preg_replace_callback(
+						'/(\bposter\s*=\s*)(["\'])([^"\']*)\2/i',
+						function ( $m ) use ( $escaped_poster ) {
+							return $m[1] . $m[2] . $escaped_poster . $m[2];
+						},
+						$attrs,
+						1
+					);
+				}
+			} else {
+				$attrs .= ' poster="' . $escaped_poster . '"';
+			}
+		}
+
+		$has_poster   = (bool) preg_match( '/\bposter\s*=\s*(["\'])([^"\']+)\1/i', $attrs );
+		$has_autoplay = (bool) preg_match( '/\bautoplay\b/i', $attrs );
+
+		if ( $optimize_preload ) {
+			$target_preload = ( $has_poster && ! $has_autoplay ) ? 'none' : 'metadata';
+			if ( preg_match( '/\bpreload\s*=\s*(["\'])([^"\']*)\1/i', $attrs, $preload_match ) ) {
+				$cur_preload = strtolower( trim( $preload_match[2] ) );
+				if ( '' === $cur_preload || ( 'none' === $target_preload && 'metadata' === $cur_preload ) ) {
+					$attrs = (string) preg_replace(
+						'/(\bpreload\s*=\s*)(["\'])([^"\']*)\2/i',
+						'$1$2' . $target_preload . '$2',
+						$attrs,
+						1
+					);
+				}
+			} elseif ( ! preg_match( '/\bpreload\b/i', $attrs ) ) {
+				$attrs .= ' preload="' . $target_preload . '"';
+			}
+
+			if ( ! preg_match( '/\bplaysinline\b/i', $attrs ) ) {
+				$attrs .= ' playsinline';
+			}
+		} elseif ( preg_match( '/\bpreload\s*=\s*(["\'])([^"\']*)\1/i', $attrs, $preload_match ) ) {
 			if ( '' === trim( $preload_match[2] ) ) {
 				$attrs = (string) preg_replace(
 					'/(\bpreload\s*=\s*)(["\'])([^"\']*)\2/i',
@@ -713,22 +857,6 @@ class SVOPT_Meta_Sync {
 			}
 		} elseif ( ! preg_match( '/\bpreload\b/i', $attrs ) ) {
 			$attrs .= ' preload="metadata"';
-		}
-
-		if ( '' !== $poster_url ) {
-			$escaped_poster = esc_url( $poster_url );
-			if ( preg_match( '/\bposter\s*=\s*(["\'])([^"\']*)\1/i', $attrs, $poster_match ) ) {
-				if ( '' === trim( $poster_match[2] ) ) {
-					$attrs = (string) preg_replace(
-						'/(\bposter\s*=\s*)(["\'])([^"\']*)\2/i',
-						'$1$2' . $escaped_poster . '$2',
-						$attrs,
-						1
-					);
-				}
-			} else {
-				$attrs .= ' poster="' . $escaped_poster . '"';
-			}
 		}
 
 		return '<video' . $attrs . '>';
@@ -814,6 +942,11 @@ class SVOPT_Meta_Sync {
 	 * @return int
 	 */
 	public function get_sync_queue_count() {
+		$settings = svopt_get_settings();
+		if ( 'remote' === ( $settings['mode'] ?? 'local' ) && $this->job_queue ) {
+			return $this->job_queue->get_pending_count();
+		}
+
 		$paths      = svopt_get_upload_paths();
 		$queue_file = $paths['queue_file'];
 
@@ -852,16 +985,23 @@ class SVOPT_Meta_Sync {
 	 * @return array<string, mixed>
 	 */
 	public function get_sidecar_status() {
+		$settings    = svopt_get_settings();
+		$mode        = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
 		$paths       = svopt_get_upload_paths();
 		$status_file = $paths['status_file'];
 		$trigger     = $paths['scan_trigger_file'];
 
 		$result = array(
+			'mode'                  => $mode,
 			'online'                => false,
 			'state'                 => 'offline',
+			'worker_id'             => '',
 			'current_file'          => '',
 			'current_codec'         => '',
 			'vaapi_available'       => false,
+			'vaapi_vendor'          => 'unknown',
+			'nvenc_available'       => false,
+			'hw_accel_label'        => __( 'CPU libx264', 'sidecar-video-optimizer' ),
 			'vaapi_device'          => '',
 			'cpu_cores'             => '',
 			'started_at'            => 0,
@@ -870,8 +1010,40 @@ class SVOPT_Meta_Sync {
 			'last_completed_status' => '',
 			'last_completed_at'     => 0,
 			'last_error'            => '',
-			'scan_requested'        => file_exists( $trigger ),
+			'scan_requested'        => ( 'local' === $mode ) && file_exists( $trigger ),
 		);
+
+		if ( 'remote' === $mode ) {
+			$data = get_option( SVOPT_Remote_API::STATUS_OPTION, array() );
+			if ( ! is_array( $data ) || empty( $data['updated_at'] ) ) {
+				return $result;
+			}
+
+			$updated_at    = (int) $data['updated_at'];
+			$heartbeat_age = max( 0, time() - $updated_at );
+			$raw_state     = isset( $data['state'] ) ? sanitize_key( (string) $data['state'] ) : 'idle';
+			$online        = ( $heartbeat_age <= 120 ) && ( 'stopped' !== $raw_state );
+
+			$result['online']                = $online;
+			$result['state']                 = $online ? $raw_state : 'offline';
+			$result['worker_id']             = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
+			$result['current_file']          = isset( $data['current_file'] ) ? sanitize_text_field( (string) $data['current_file'] ) : '';
+			$result['current_codec']         = isset( $data['current_codec'] ) ? sanitize_text_field( (string) $data['current_codec'] ) : '';
+			$result['vaapi_available']       = ! empty( $data['vaapi_available'] );
+			$result['vaapi_vendor']          = isset( $data['vaapi_vendor'] ) ? sanitize_key( (string) $data['vaapi_vendor'] ) : 'unknown';
+			$result['nvenc_available']       = ! empty( $data['nvenc_available'] );
+			$result['hw_accel_label']        = $this->resolve_hw_accel_label( $data );
+			$result['vaapi_device']          = isset( $data['vaapi_device'] ) ? sanitize_text_field( (string) $data['vaapi_device'] ) : '';
+			$result['cpu_cores']             = isset( $data['cpu_cores'] ) ? sanitize_text_field( (string) $data['cpu_cores'] ) : '';
+			$result['started_at']            = isset( $data['started_at'] ) ? (int) $data['started_at'] : 0;
+			$result['heartbeat_age']         = $heartbeat_age;
+			$result['last_completed_file']   = isset( $data['last_completed_file'] ) ? sanitize_text_field( (string) $data['last_completed_file'] ) : '';
+			$result['last_completed_status'] = isset( $data['last_completed_status'] ) ? sanitize_text_field( (string) $data['last_completed_status'] ) : '';
+			$result['last_completed_at']     = isset( $data['last_completed_at'] ) ? (int) $data['last_completed_at'] : 0;
+			$result['last_error']            = isset( $data['last_error'] ) ? sanitize_text_field( (string) $data['last_error'] ) : '';
+
+			return $result;
+		}
 
 		if ( ! file_exists( $status_file ) ) {
 			return $result;
@@ -900,6 +1072,9 @@ class SVOPT_Meta_Sync {
 		$result['current_file']          = isset( $data['current_file'] ) ? sanitize_text_field( (string) $data['current_file'] ) : '';
 		$result['current_codec']         = isset( $data['current_codec'] ) ? sanitize_text_field( (string) $data['current_codec'] ) : '';
 		$result['vaapi_available']       = ! empty( $data['vaapi_available'] );
+		$result['vaapi_vendor']          = isset( $data['vaapi_vendor'] ) ? sanitize_key( (string) $data['vaapi_vendor'] ) : 'unknown';
+		$result['nvenc_available']       = ! empty( $data['nvenc_available'] );
+		$result['hw_accel_label']        = $this->resolve_hw_accel_label( $data );
 		$result['vaapi_device']          = isset( $data['vaapi_device'] ) ? sanitize_text_field( (string) $data['vaapi_device'] ) : '';
 		$result['cpu_cores']             = isset( $data['cpu_cores'] ) ? sanitize_text_field( (string) $data['cpu_cores'] ) : '';
 		$result['started_at']            = isset( $data['started_at'] ) ? (int) $data['started_at'] : 0;
@@ -910,6 +1085,32 @@ class SVOPT_Meta_Sync {
 		$result['last_error']            = isset( $data['last_error'] ) ? sanitize_text_field( (string) $data['last_error'] ) : '';
 
 		return $result;
+	}
+
+	/**
+	 * Resolve a human-readable hardware acceleration label from sidecar/worker status data.
+	 *
+	 * @param array<string, mixed> $data Raw status array.
+	 * @return string
+	 */
+	private function resolve_hw_accel_label( array $data ) {
+		if ( ! empty( $data['hw_accel_label'] ) ) {
+			return sanitize_text_field( (string) $data['hw_accel_label'] );
+		}
+		if ( ! empty( $data['nvenc_available'] ) ) {
+			return __( 'NVIDIA NVENC', 'sidecar-video-optimizer' );
+		}
+		if ( ! empty( $data['vaapi_available'] ) ) {
+			$vendor = isset( $data['vaapi_vendor'] ) ? sanitize_key( (string) $data['vaapi_vendor'] ) : '';
+			if ( 'intel' === $vendor ) {
+				return __( 'Intel VAAPI', 'sidecar-video-optimizer' );
+			}
+			if ( 'amd' === $vendor ) {
+				return __( 'AMD VAAPI', 'sidecar-video-optimizer' );
+			}
+			return __( 'VAAPI GPU', 'sidecar-video-optimizer' );
+		}
+		return __( 'CPU libx264', 'sidecar-video-optimizer' );
 	}
 
 	/**
@@ -938,6 +1139,7 @@ class SVOPT_Meta_Sync {
 					SUM(CASE WHEN pm_ver.meta_value IS NOT NULL AND pm_ver.meta_value <> '' AND pm_status.meta_value = 'fast_path' THEN 1 ELSE 0 END) AS fast_path_count,
 					SUM(CASE WHEN pm_ver.meta_value IS NULL OR pm_ver.meta_value = '' THEN 1 ELSE 0 END) AS unprocessed_count,
 					SUM(CASE WHEN (pm_ver.meta_value IS NULL OR pm_ver.meta_value = '') AND pm_status.meta_value = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+					SUM(CASE WHEN (pm_ver.meta_value IS NULL OR pm_ver.meta_value = '') AND pm_status.meta_value = 'failed' THEN 1 ELSE 0 END) AS failed_count,
 					SUM(CASE WHEN pm_ver.meta_value IS NOT NULL AND pm_ver.meta_value <> '' THEN COALESCE(CAST(NULLIF(pm_orig.meta_value, '') AS UNSIGNED), 0) ELSE 0 END) AS total_orig_bytes,
 					SUM(CASE WHEN pm_ver.meta_value IS NOT NULL AND pm_ver.meta_value <> '' THEN COALESCE(CAST(NULLIF(pm_opt.meta_value, '') AS UNSIGNED), 0) ELSE 0 END) AS total_opt_bytes,
 					SUM(CASE WHEN pm_ver.meta_value IS NOT NULL AND pm_ver.meta_value <> '' THEN COALESCE(CAST(NULLIF(pm_saved.meta_value, '') AS UNSIGNED), 0) ELSE 0 END) AS total_saved_bytes
@@ -955,9 +1157,71 @@ class SVOPT_Meta_Sync {
 			ARRAY_A
 		);
 
-		// Recent 5 video attachments for live activity display; cached via wp_cache_set.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-		$recent_rows = $wpdb->get_results(
+		$recent_activity = $this->get_activity_videos( 5, 0 );
+
+		$total_videos      = isset( $agg['total_videos'] ) ? (int) $agg['total_videos'] : 0;
+		$transcoded_count  = isset( $agg['transcoded_count'] ) ? (int) $agg['transcoded_count'] : 0;
+		$fast_path_count   = isset( $agg['fast_path_count'] ) ? (int) $agg['fast_path_count'] : 0;
+		$unprocessed_count = isset( $agg['unprocessed_count'] ) ? (int) $agg['unprocessed_count'] : 0;
+		$pending_count     = isset( $agg['pending_count'] ) ? (int) $agg['pending_count'] : 0;
+		$failed_count      = isset( $agg['failed_count'] ) ? (int) $agg['failed_count'] : 0;
+		$untracked_count   = max( 0, $unprocessed_count - $pending_count - $failed_count );
+		$total_orig_bytes  = isset( $agg['total_orig_bytes'] ) ? (int) $agg['total_orig_bytes'] : 0;
+		$total_opt_bytes   = isset( $agg['total_opt_bytes'] ) ? (int) $agg['total_opt_bytes'] : 0;
+		$total_saved_bytes = $total_orig_bytes - $total_opt_bytes;
+		$saved_percent     = $total_orig_bytes > 0 ? round( ( $total_saved_bytes / $total_orig_bytes ) * 100, 1 ) : 0;
+
+		$summary = array(
+			'total_videos'      => $total_videos,
+			'transcoded_count'  => $transcoded_count,
+			'fast_path_count'   => $fast_path_count,
+			'unprocessed_count' => $unprocessed_count,
+			'pending_count'     => $pending_count,
+			'failed_count'      => $failed_count,
+			'untracked_count'   => $untracked_count,
+			'sync_queue_count'  => $this->get_sync_queue_count(),
+			'total_orig_bytes'  => $total_orig_bytes,
+			'total_opt_bytes'   => $total_opt_bytes,
+			'total_saved_bytes' => $total_saved_bytes,
+			'saved_percent'     => $saved_percent,
+			'recent_videos'     => $recent_activity['items'],
+		);
+
+		wp_cache_set( 'summary', $summary, self::STATS_CACHE_GROUP, 10 );
+
+		return $summary;
+	}
+
+	/**
+	 * Fetch paginated video optimization activity across the Media Library.
+	 *
+	 * @param int $limit  Maximum rows to return (1-200).
+	 * @param int $offset Row offset.
+	 * @return array<string, mixed>
+	 */
+	public function get_activity_videos( $limit = 5, $offset = 0 ) {
+		global $wpdb;
+
+		$limit           = max( 1, min( 200, (int) $limit ) );
+		$offset          = max( 0, (int) $offset );
+		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
+
+		// Count total video attachments for pagination metadata.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$total = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(p.ID)
+				 FROM {$wpdb->posts} p
+				 WHERE p.post_type = 'attachment'
+				   AND p.post_mime_type LIKE %s
+				   AND p.post_status <> 'trash'",
+				$video_mime_like
+			)
+		);
+
+		// Fetch paginated video activity ordered by most recent sync/upload timestamp.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$rows = $wpdb->get_results(
 			$wpdb->prepare(
 				"SELECT
 					p.ID,
@@ -970,7 +1234,8 @@ class SVOPT_Meta_Sync {
 					pm_orig.meta_value AS orig_size,
 					pm_opt.meta_value AS opt_size,
 					pm_saved.meta_value AS saved_bytes,
-					pm_synced.meta_value AS synced_at
+					pm_synced.meta_value AS synced_at,
+					pm_err.meta_value AS last_error
 				 FROM {$wpdb->posts} p
 				 LEFT JOIN {$wpdb->postmeta} pm_ver ON (p.ID = pm_ver.post_id AND pm_ver.meta_key = '_svopt_opt_ver')
 				 LEFT JOIN {$wpdb->postmeta} pm_status ON (p.ID = pm_status.post_id AND pm_status.meta_key = '_svopt_opt_status')
@@ -980,38 +1245,34 @@ class SVOPT_Meta_Sync {
 				 LEFT JOIN {$wpdb->postmeta} pm_opt ON (p.ID = pm_opt.post_id AND pm_opt.meta_key = '_svopt_opt_size')
 				 LEFT JOIN {$wpdb->postmeta} pm_saved ON (p.ID = pm_saved.post_id AND pm_saved.meta_key = '_svopt_saved_bytes')
 				 LEFT JOIN {$wpdb->postmeta} pm_synced ON (p.ID = pm_synced.post_id AND pm_synced.meta_key = '_svopt_opt_synced_at')
+				 LEFT JOIN {$wpdb->postmeta} pm_err ON (p.ID = pm_err.post_id AND pm_err.meta_key = '_svopt_last_error')
 				 WHERE p.post_type = 'attachment'
 				   AND p.post_mime_type LIKE %s
 				   AND p.post_status <> 'trash'
 				 ORDER BY COALESCE(NULLIF(pm_synced.meta_value, ''), p.post_date_gmt) DESC, p.ID DESC
-				 LIMIT 5",
-				$video_mime_like
+				 LIMIT %d OFFSET %d",
+				$video_mime_like,
+				$limit,
+				$offset
 			),
 			ARRAY_A
 		);
 
-		$total_videos      = isset( $agg['total_videos'] ) ? (int) $agg['total_videos'] : 0;
-		$transcoded_count  = isset( $agg['transcoded_count'] ) ? (int) $agg['transcoded_count'] : 0;
-		$fast_path_count   = isset( $agg['fast_path_count'] ) ? (int) $agg['fast_path_count'] : 0;
-		$unprocessed_count = isset( $agg['unprocessed_count'] ) ? (int) $agg['unprocessed_count'] : 0;
-		$pending_count     = isset( $agg['pending_count'] ) ? (int) $agg['pending_count'] : 0;
-		$untracked_count   = max( 0, $unprocessed_count - $pending_count );
-		$total_orig_bytes  = isset( $agg['total_orig_bytes'] ) ? (int) $agg['total_orig_bytes'] : 0;
-		$total_opt_bytes   = isset( $agg['total_opt_bytes'] ) ? (int) $agg['total_opt_bytes'] : 0;
-		$total_saved_bytes = $total_orig_bytes - $total_opt_bytes;
-		$saved_percent     = $total_orig_bytes > 0 ? round( ( $total_saved_bytes / $total_orig_bytes ) * 100, 1 ) : 0;
-
-		$recent_videos = array();
-		if ( is_array( $recent_rows ) ) {
-			foreach ( $recent_rows as $row ) {
+		$items = array();
+		if ( is_array( $rows ) ) {
+			foreach ( $rows as $row ) {
 				$vid        = (int) $row['ID'];
 				$has_ver    = ! empty( $row['opt_ver'] );
 				$raw_status = isset( $row['opt_status'] ) ? (string) $row['opt_status'] : '';
+				$last_err   = '';
 
 				if ( $has_ver ) {
 					$status = ( 'fast_path' === $raw_status ) ? 'fast_path' : 'transcoded';
 				} elseif ( 'pending' === $raw_status ) {
 					$status = 'pending';
+				} elseif ( 'failed' === $raw_status ) {
+					$status   = 'failed';
+					$last_err = isset( $row['last_error'] ) ? sanitize_text_field( (string) $row['last_error'] ) : '';
 				} else {
 					$status = 'untracked';
 				}
@@ -1026,11 +1287,12 @@ class SVOPT_Meta_Sync {
 				$opt_bytes   = isset( $row['opt_size'] ) ? (int) $row['opt_size'] : 0;
 				$saved_bytes = ( $orig_bytes > 0 && $opt_bytes > 0 ) ? ( $orig_bytes - $opt_bytes ) : 0;
 
-				$recent_videos[] = array(
+				$items[] = array(
 					'id'           => $vid,
 					'title'        => $title,
 					'edit_url'     => admin_url( 'post.php?post=' . $vid . '&action=edit' ),
 					'status'       => $status,
+					'last_error'   => $last_err,
 					'source_codec' => isset( $row['source_codec'] ) ? (string) $row['source_codec'] : '',
 					'codec'        => isset( $row['opt_codec'] ) ? (string) $row['opt_codec'] : '',
 					'orig_bytes'   => $orig_bytes,
@@ -1041,24 +1303,42 @@ class SVOPT_Meta_Sync {
 			}
 		}
 
-		$summary = array(
-			'total_videos'      => $total_videos,
-			'transcoded_count'  => $transcoded_count,
-			'fast_path_count'   => $fast_path_count,
-			'unprocessed_count' => $unprocessed_count,
-			'pending_count'     => $pending_count,
-			'untracked_count'   => $untracked_count,
-			'sync_queue_count'  => $this->get_sync_queue_count(),
-			'total_orig_bytes'  => $total_orig_bytes,
-			'total_opt_bytes'   => $total_opt_bytes,
-			'total_saved_bytes' => $total_saved_bytes,
-			'saved_percent'     => $saved_percent,
-			'recent_videos'     => $recent_videos,
+		return array(
+			'items'    => $items,
+			'total'    => $total,
+			'limit'    => $limit,
+			'offset'   => $offset,
+			'has_more' => ( $offset + count( $items ) ) < $total,
 		);
+	}
 
-		wp_cache_set( 'summary', $summary, self::STATS_CACHE_GROUP, 10 );
+	/**
+	 * Append human-readable byte sizes to activity video items for REST responses.
+	 *
+	 * @param array<int, array<string, mixed>> $items Raw activity rows.
+	 * @return array<int, array<string, mixed>>
+	 */
+	public function format_activity_items( array $items ) {
+		$formatted = array();
 
-		return $summary;
+		foreach ( $items as $item ) {
+			$orig  = isset( $item['orig_bytes'] ) ? (int) $item['orig_bytes'] : 0;
+			$opt   = isset( $item['opt_bytes'] ) ? (int) $item['opt_bytes'] : 0;
+			$saved = isset( $item['saved_bytes'] ) ? (int) $item['saved_bytes'] : 0;
+
+			$item['orig_formatted'] = $orig > 0 ? size_format( $orig, 1 ) : '—';
+			$item['opt_formatted']  = $opt > 0 ? size_format( $opt, 1 ) : '—';
+			if ( $saved > 0 ) {
+				$item['saved_formatted'] = size_format( $saved, 1 );
+			} elseif ( $saved < 0 ) {
+				$item['saved_formatted'] = '+' . size_format( abs( $saved ), 1 );
+			} else {
+				$item['saved_formatted'] = '—';
+			}
+			$formatted[] = $item;
+		}
+
+		return $formatted;
 	}
 
 	/**
@@ -1118,7 +1398,7 @@ class SVOPT_Meta_Sync {
 	 */
 	public function maybe_requeue_stale_pending_videos() {
 		$settings = svopt_get_settings();
-		if ( empty( $settings['enabled'] ) ) {
+		if ( empty( $settings['enabled'] ) || 'remote' === ( $settings['mode'] ?? 'local' ) ) {
 			return 0;
 		}
 
@@ -1213,11 +1493,7 @@ class SVOPT_Meta_Sync {
 			}
 
 			$rel_path = ltrim( str_replace( '\\', '/', (string) $row['rel_path'] ), '/' );
-			if ( '' === $rel_path || false !== strpos( $rel_path, '..' ) ) {
-				continue;
-			}
-
-			if ( ! file_exists( $paths['basedir'] . '/' . $rel_path ) ) {
+			if ( '' === $rel_path || '' === svopt_resolve_upload_path( $rel_path, true ) ) {
 				continue;
 			}
 
@@ -1231,8 +1507,12 @@ class SVOPT_Meta_Sync {
 			return 0;
 		}
 
+		if ( ! svopt_ensure_state_dir() ) {
+			return 0;
+		}
+
 		$fs = svopt_get_filesystem();
-		if ( ! $fs || ! wp_is_writable( $paths['basedir'] ) ) {
+		if ( ! $fs || ! wp_is_writable( $paths['state_dir'] ) ) {
 			return 0;
 		}
 
@@ -1269,5 +1549,93 @@ class SVOPT_Meta_Sync {
 		}
 
 		return count( $eligible );
+	}
+
+	/**
+	 * Atomically write .svopt/scan targeting all currently unprocessed Media Library videos.
+	 *
+	 * @return array<string, mixed> Associative array with 'ok' (bool) and 'count' (int).
+	 */
+	public function trigger_local_scan() {
+		svopt_ensure_state_dir();
+		$paths         = svopt_get_upload_paths();
+		$trigger_file  = $paths['scan_trigger_file'];
+		$tmp_file      = $trigger_file . '.tmp';
+		$fs            = svopt_get_filesystem();
+		$paths_to_scan = $this->get_unprocessed_video_rel_paths();
+
+		$lines = array( '# scan requested ' . gmdate( 'c' ) );
+		foreach ( $paths_to_scan as $rel_path ) {
+			$clean = ltrim( str_replace( '\\', '/', (string) $rel_path ), '/' );
+			if ( '' !== $clean && false === strpos( $clean, '..' ) ) {
+				$lines[] = $clean;
+			}
+		}
+		$payload = implode( "\n", $lines ) . "\n";
+
+		$written = false;
+		if ( $fs && wp_is_writable( $paths['state_dir'] ) ) {
+			if ( $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
+				if ( $fs->move( $tmp_file, $trigger_file, true ) ) {
+					$written = true;
+				} else {
+					wp_delete_file( $tmp_file );
+				}
+			}
+		}
+
+		return array(
+			'ok'    => $written,
+			'count' => count( $lines ) - 1,
+		);
+	}
+
+	/**
+	 * Clear local auto-requeue retry counters on unprocessed video attachments so they can be re-scanned cleanly.
+	 *
+	 * @return int Number of attachments reset.
+	 */
+	public function reset_local_retry_counters() {
+		global $wpdb;
+
+		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
+
+		// Find unprocessed video attachments with local retry or error metadata so they can be cleanly re-queued.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT DISTINCT p.ID
+				 FROM {$wpdb->posts} p
+				 INNER JOIN {$wpdb->postmeta} pm_req ON (p.ID = pm_req.post_id AND pm_req.meta_key IN ('_svopt_requeue_attempts', '_svopt_last_requeue_at', '_svopt_last_error'))
+				 LEFT JOIN {$wpdb->postmeta} pm_ver ON (p.ID = pm_ver.post_id AND pm_ver.meta_key = '_svopt_opt_ver')
+				 WHERE p.post_type = 'attachment'
+				   AND p.post_mime_type LIKE %s
+				   AND p.post_status <> 'trash'
+				   AND (pm_ver.meta_value IS NULL OR pm_ver.meta_value = '')",
+				$video_mime_like
+			)
+		);
+
+		if ( ! is_array( $ids ) || empty( $ids ) ) {
+			return 0;
+		}
+
+		$count = 0;
+		foreach ( $ids as $vid ) {
+			$vid = (int) $vid;
+			if ( $vid <= 0 ) {
+				continue;
+			}
+			delete_post_meta( $vid, '_svopt_requeue_attempts' );
+			delete_post_meta( $vid, '_svopt_last_requeue_at' );
+			delete_post_meta( $vid, '_svopt_last_error' );
+			update_post_meta( $vid, '_svopt_opt_status', 'pending' );
+			$count++;
+		}
+
+		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
+		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
+
+		return $count;
 	}
 }

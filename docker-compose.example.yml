@@ -30,7 +30,8 @@ services:
 
   sidecar-video-optimizer:
     # Multi-arch image (linux/amd64 + linux/arm64):
-    # - Intel VAAPI hardware acceleration is used automatically on amd64 hosts with /dev/dri
+    # - Intel & AMD VAAPI hardware acceleration is used automatically on hosts with /dev/dri
+    # - NVIDIA NVENC (h264_nvenc) is used automatically when exposed via NVIDIA Container Toolkit
     # - ARM64 / CPU-only hosts automatically use libx264 CPU encoding
     image: ghcr.io/erbros/sidecar-video-optimizer:latest
     # To build locally instead of pulling from GHCR, uncomment:
@@ -38,10 +39,12 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    # Intel Quick Sync / VAAPI hardware acceleration (Linux hosts with /dev/dri).
-    # Remove or comment out the `devices` block on CPU-only hosts or macOS.
+    # Intel Quick Sync / AMD Radeon VAAPI hardware acceleration (Linux hosts with /dev/dri).
+    # Remove or comment out the `devices` block on CPU-only hosts, macOS, or NVIDIA-only hosts.
     devices:
       - /dev/dri:/dev/dri
+    # For NVIDIA NVENC hardware encoding, install NVIDIA Container Toolkit and uncomment:
+    # gpus: all
     environment:
       PUID: 33
       PGID: 33
@@ -49,6 +52,7 @@ services:
       NICE_LEVEL: 19
       ENABLE_VAAPI: "true"
       VAAPI_DEVICE: /dev/dri/renderD128
+      ENABLE_NVENC: "auto"
       SCAN_EXISTING_ON_START: "false"
     volumes:
       - wp_uploads:/uploads

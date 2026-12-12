@@ -1,46 +1,91 @@
 === Sidecar Video Optimizer ===
 Contributors: Erbros
 Tags: video, ffmpeg, docker, optimization, mp4
-Requires at least: 6.0
+Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.0.0
+Stable tag: 2.0.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
-Transcode uploaded videos to web-optimized H.264 MP4 and generate poster images using a self-hosted Docker sidecar.
+Automatically optimize uploaded WordPress videos to H.264 MP4 and generate poster images using your own local or remote Docker container.
 
 == Description ==
 
-Sidecar Video Optimizer keeps FFmpeg out of your WordPress container by pairing this plugin with an open-source, self-hosted Docker video sidecar.
+**Sidecar Video Optimizer** automatically converts heavy or incompatible uploaded videos (like large iPhone `.mov` clips or screen recordings) into smaller, web-ready H.264 MP4 files and creates poster images—without slowing down your web server or paying for third-party video APIs.
 
-* **Universal Safari/iOS/Android/Desktop Playback:** H.264 (`yuv420p`, BT.709 TV range `16-235`, `+faststart`), 48 kHz stereo AAC audio, baked rotation, and `RPReplay*` iOS screen recording handling.
-* **Intel VAAPI + CPU Fallback:** Uses full-GPU `h264_vaapi` hardware acceleration with a stall watchdog on `amd64` hosts and falls back automatically to `i965` or `libx264` CPU encoding (`linux/amd64` and `linux/arm64`).
-* **Smart Bitrate Ceilings & Size Guard:** Separate Fast-Path and Transcode Max Bitrate caps (default `6.0` Mbps), post-transcode size guard so already-compatible MP4s never grow, and lossless H.264 stream copy remuxing when re-encoding would bloat.
-* **Configurable Video Formats:** Supports 17 FFmpeg video formats (13 enabled by default, matching WordPress core formats + modern containers) with safe unique `.mp4` renaming on upload.
-* **Live Gutenberg & Media Library Integration:** Shows live optimization progress inside the block editor and reloads blocks once ready, adds a read-only Media Library optimization status/savings column, and provides a live sidecar dashboard under Settings.
-* **Automatic Poster & Featured Images:** Generates `-poster.jpg` frames at a configurable position (default 25%), inherits parent video dates, updates rendered `<video>` tags without breaking saved blocks, and optionally hides posters from Media Library clutter.
-* **Cache-Busting & Reboot Recovery:** Appends `?v=<filesize>-<mtime>` cleanly on rendered video tags after optimization, refreshes WordPress metadata, and automatically re-queues missed `pending` uploads when the sidecar restarts.
+= Important: Companion Docker Container Required =
 
-= Companion Docker Sidecar =
+WordPress and PHP cannot transcode video on their own. **To optimize videos, this plugin must be paired with our free, open-source Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).**
 
-This plugin works alongside the self-hosted, open-source companion Docker container hosted at [https://github.com/Erbros/sidecar-video-optimizer](https://github.com/Erbros/sidecar-video-optimizer) and published multi-arch (`linux/amd64`, `linux/arm64`) at `ghcr.io/erbros/sidecar-video-optimizer:latest`. All video transcoding and poster extraction happen locally on your own infrastructure—no media, metadata, or telemetry is ever sent to any third-party cloud service.
+You can run the Docker container in either of two ways:
+
+1. **Local Sidecar (Same Server):** Run the container alongside WordPress sharing the `wp-content/uploads` folder. Files stay on disk with zero network transfer.
+2. **Remote Worker (Separate Server / Shared Hosting):** Run the Docker container on a separate VPS, home server, or NAS while WordPress lives anywhere else. The container connects outward to your WordPress site over HTTPS—no open ports needed on your Docker host.
+
+If the container is offline, WordPress uploads still work normally and videos wait safely in the queue until the container reconnects.
+
+= Key Features =
+
+* **Plays Everywhere:** Converts videos to universally supported H.264 MP4 (`yuv420p`, BT.709 color, `+faststart`) with 48 kHz stereo AAC audio and fixes mobile rotation quirks.
+* **Smaller Files, Never Bigger:** Caps resolution (default 1080p) and bitrate (default 6 Mbps), skips already-optimal videos (`fast_path`), and never replaces an original file with a larger transcode.
+* **Works Across Networks (Remote Worker Mode):** Pulls jobs securely over HTTPS using HMAC-SHA256 authentication, uploads finished videos back in small chunks, and supports multiple WordPress sites from one worker.
+* **Fast Remote Pre-Check:** Checks MP4 headers in WordPress before transferring files, skipping full downloads/uploads for already-optimized videos.
+* **Hardware Acceleration + CPU Fallback:** Supports Intel Quick Sync (VAAPI), AMD Radeon (VAAPI), and NVIDIA NVENC on `amd64` with automatic `libx264` CPU fallback (`amd64` and `arm64`).
+* **Automatic Posters & Featured Images:** Extracts a `-poster.jpg` thumbnail at a configurable timestamp and can automatically set it as the post's Featured Image.
+* **Live WordPress Integration:** Updates the Gutenberg Video block live as optimization finishes, displays savings and status in the Media Library, and keeps browser caches fresh.
+* **100% Self-Hosted & Private:** Your videos never leave your own infrastructure.
+
+The companion Docker container source code and setup templates are available at [https://github.com/Erbros/sidecar-video-optimizer](https://github.com/Erbros/sidecar-video-optimizer).
 
 == Installation ==
 
-1. Deploy the companion Docker sidecar container (`ghcr.io/erbros/sidecar-video-optimizer:latest`) sharing the WordPress `/wp-content/uploads` volume mounted at `/uploads`.
-2. Upload the `sidecar-video-optimizer` folder to `/wp-content/plugins/` and activate the plugin.
-3. Configure encoding, allowed formats, and poster options under **Settings -> Sidecar Video Optimizer**.
+= Step 1: Install the WordPress Plugin =
+1. Upload the `sidecar-video-optimizer` folder to `/wp-content/plugins/` (or install via **Plugins → Add New**).
+2. Activate **Sidecar Video Optimizer** in WordPress Admin.
+3. Open **Settings → Sidecar Video Optimizer** to review video limits, allowed formats, and poster options.
+
+= Step 2: Run the Required Companion Docker Container =
+Choose the mode matching your hosting setup:
+
+* **Local Sidecar (WordPress + Docker on the same server):**
+  Deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
+* **Remote Worker (WordPress and Docker on different servers / shared hosting):**
+  Switch **Deployment Mode** to **Remote Worker** on the plugin settings page, then copy the generated `docker-compose` snippet (with your `WP_URL` and `WP_SECRET`) to your Docker host and start the container.
+
+Once running, the status banner on **Settings → Sidecar Video Optimizer** will change to **Online**.
 
 == Frequently Asked Questions ==
 
-= Does this plugin send videos to an external cloud service? =
-No. All transcoding is performed locally by your self-hosted Docker sidecar container using a shared uploads volume.
+= Do I need to run a Docker container for this plugin to work? =
+**Yes.** The WordPress plugin manages uploads, settings, posters, and metadata, while all actual video conversion and frame extraction happen inside the companion Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).
 
-= What happens if the Docker sidecar is stopped or restarted? =
-WordPress uploads continue to work normally without interruption. Newly uploaded videos remain marked as `pending`, and once the sidecar comes back online, the plugin automatically sends a targeted recovery scan for those pending uploads (you can also enable full startup scans of older pre-existing videos in settings).
+= Can I use this if my WordPress site is on shared hosting? =
+**Yes.** Choose **Remote Worker** mode in settings and run the Docker container on any Linux machine, VPS, NAS, or home server with Docker. The container pulls jobs outward over HTTPS, so you do not need Docker on your web host or open inbound ports on your worker.
+
+= Does this plugin send videos to an external cloud service? =
+No. All video processing happens exclusively on hardware you control—either on the same host (Local Sidecar) or on your own remote Docker server (Remote Worker).
+
+= What happens if the Docker container is stopped or offline? =
+Video uploads continue normally without errors. Newly uploaded videos are marked as `pending` (and queued in WordPress in Remote Mode) and will automatically be processed once the container comes back online.
 
 == Changelog ==
 
+= 2.0.0 =
+* Added **Remote Worker Mode (`MODE=remote`)** so the Docker container and WordPress can run on separate servers or networks over HTTPS with HMAC-SHA256 + nonce replay protection, renewable database job leases, and chunked uploads.
+* Added multi-site worker support (`WP_SITE_N_URL` / `WP_SITE_N_SECRET` and `*_SECRET_FILE`).
+* Added pure-PHP MP4 pre-check in WordPress to skip redundant transfers for already-optimized or already-compliant low-bitrate MP4s (with bounded HTTP byte-range poster extraction).
+* Added NVIDIA NVENC (`h264_nvenc`) and AMD Radeon VAAPI hardware acceleration, plus gentle resolution-aware GPU VBR target bitrate scaling for low-resolution clips.
+* Added WP-CLI commands (`wp svopt status`, `wp svopt scan`, `wp svopt sync`, `wp svopt retry-failed`).
+* Added Core Web Vitals frontend video optimization (`preload="none"` and `playsinline` for videos with posters, enabled by default).
+* Added paginated **Show All Activity** view, failed job surfacing in the dashboard and Media Library, one-click **Retry Failed Jobs**, and automatic stale temp/job housekeeping.
+* Hardened security across plugin and container: moved internal state and staging files into protected `wp-content/uploads/.svopt/` (with `.htaccess`/`index.php` and automatic one-time migration from v1.x dotfiles), one-time secret display after generation, FFmpeg protocol whitelist, container magic-byte upload validation, path containment guards, and Multisite network uninstall support.
+* Added `mtime` tracking to local `processed.log` entries so re-uploaded files with identical names/sizes are re-checked automatically, and kept generated posters visible in the Media Library by default.
+
 = 1.0.0 =
-* Initial Phase 1 (Local Mode) release with multi-arch (`amd64`/`arm64`) Docker sidecar, full-GPU Intel VAAPI + `libx264` fallback, live Gutenberg editor sync, Media Library status column, configurable video formats, and automatic reboot recovery.
+* Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
+
+== Upgrade Notice ==
+
+= 2.0.0 =
+Local Sidecar users upgrading from 1.0.0 should update both the plugin and Docker container together. Internal state files automatically migrate to uploads/.svopt/ (Nginx users should deny access to that folder).

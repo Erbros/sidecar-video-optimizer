@@ -3,8 +3,8 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           1.0.0
- * Requires at least: 6.0
+ * Version:           2.0.0
+ * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
  * License:           GPL-3.0-or-later
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '1.0.0' );
+define( 'SVOPT_VERSION', '2.0.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SVOPT_OPTION_KEY', 'svopt_settings' );
@@ -24,9 +24,15 @@ define( 'SVOPT_CRON_HOOK', 'svopt_process_queue_event' );
 
 require_once SVOPT_PLUGIN_DIR . 'includes/class-upload-handler.php';
 require_once SVOPT_PLUGIN_DIR . 'includes/class-poster-manager.php';
+require_once SVOPT_PLUGIN_DIR . 'includes/class-job-queue.php';
 require_once SVOPT_PLUGIN_DIR . 'includes/class-meta-sync.php';
+require_once SVOPT_PLUGIN_DIR . 'includes/class-remote-api.php';
 require_once SVOPT_PLUGIN_DIR . 'includes/class-editor-sync.php';
 require_once SVOPT_PLUGIN_DIR . 'includes/class-admin-settings.php';
+
+if ( defined( 'WP_CLI' ) && WP_CLI ) {
+	require_once SVOPT_PLUGIN_DIR . 'includes/class-cli-commands.php';
+}
 
 /**
  * Return the catalog of FFmpeg-supported video formats.
@@ -267,6 +273,8 @@ function svopt_get_enabled_video_extensions( $settings = null ) {
  */
 function svopt_get_default_settings() {
 	return array(
+		'mode'                          => 'local',
+		'allow_insecure_http'           => false,
 		'enabled'                       => true,
 		'scan_existing_on_start'        => false,
 		'max_width'                     => 1920,
@@ -281,7 +289,8 @@ function svopt_get_default_settings() {
 		'generate_poster'               => true,
 		'poster_position_percent'       => 25,
 		'auto_featured_image'           => true,
-		'hide_posters_in_media_library' => true,
+		'hide_posters_in_media_library' => false,
+		'optimize_video_preload'        => true,
 	);
 }
 
@@ -307,16 +316,184 @@ function svopt_get_upload_paths() {
 	$upload_dir = wp_upload_dir();
 	$basedir    = untrailingslashit( (string) $upload_dir['basedir'] );
 	$baseurl    = untrailingslashit( (string) $upload_dir['baseurl'] );
+	$state_dir  = $basedir . '/.svopt';
 
 	return array(
-		'basedir'         => $basedir,
-		'baseurl'         => $baseurl,
-		'config_file'       => $basedir . '/.sidecar-video-optimizer-config.json',
-		'queue_file'        => $basedir . '/.sidecar-video-optimizer.queue',
-		'processing_file'   => $basedir . '/.sidecar-video-optimizer.queue.processing',
-		'status_file'       => $basedir . '/.sidecar-video-optimizer-status.json',
-		'scan_trigger_file' => $basedir . '/.sidecar-video-optimizer.scan',
+		'basedir'           => $basedir,
+		'baseurl'           => $baseurl,
+		'state_dir'         => $state_dir,
+		'remote_tmp_dir'    => $state_dir . '/remote-tmp',
+		'config_file'       => $state_dir . '/config.json',
+		'queue_file'        => $state_dir . '/queue',
+		'processing_file'   => $state_dir . '/queue.processing',
+		'status_file'       => $state_dir . '/status.json',
+		'scan_trigger_file' => $state_dir . '/scan',
+		'processed_log'     => $state_dir . '/processed.log',
 	);
+}
+
+/**
+ * Ensure the protected .svopt state directory exists, write Apache/directory guards,
+ * and perform one-time migration of legacy root dotfiles into .svopt/.
+ *
+ * @return bool True when state_dir exists and is writable.
+ */
+function svopt_ensure_state_dir() {
+	$paths     = svopt_get_upload_paths();
+	$state_dir = $paths['state_dir'];
+	$basedir   = $paths['basedir'];
+
+	if ( ! is_dir( $state_dir ) ) {
+		wp_mkdir_p( $state_dir );
+	}
+
+	if ( ! is_dir( $state_dir ) || ! wp_is_writable( $state_dir ) ) {
+		return false;
+	}
+
+	$htaccess_file     = $state_dir . '/.htaccess';
+	$index_file        = $state_dir . '/index.php';
+	$legacy_processed  = $basedir . '/.sidecar-video-optimizer-processed.log';
+	$legacy_queue      = $basedir . '/.sidecar-video-optimizer.queue';
+	$legacy_config     = $basedir . '/.sidecar-video-optimizer-config.json';
+	$legacy_status     = $basedir . '/.sidecar-video-optimizer-status.json';
+	$legacy_scan       = $basedir . '/.sidecar-video-optimizer.scan';
+	$legacy_remote_tmp = $basedir . '/.svopt-remote-tmp';
+
+	$needs_fs = ! file_exists( $htaccess_file )
+		|| ! file_exists( $index_file )
+		|| file_exists( $legacy_processed )
+		|| file_exists( $legacy_queue )
+		|| is_dir( $legacy_remote_tmp );
+
+	$fs = $needs_fs ? svopt_get_filesystem() : null;
+
+	if ( ! file_exists( $htaccess_file ) && $fs ) {
+		$htaccess_body = "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n";
+		$fs->put_contents( $htaccess_file, $htaccess_body, FS_CHMOD_FILE );
+	}
+
+	if ( ! file_exists( $index_file ) && $fs ) {
+		$fs->put_contents( $index_file, "<?php\n// Silence is golden.\n", FS_CHMOD_FILE );
+	}
+
+	if ( file_exists( $legacy_processed ) ) {
+		if ( ! file_exists( $paths['processed_log'] ) ) {
+			if ( $fs ) {
+				$fs->move( $legacy_processed, $paths['processed_log'], false );
+			}
+		} else {
+			wp_delete_file( $legacy_processed );
+		}
+	}
+
+	if ( file_exists( $legacy_queue ) ) {
+		if ( ! file_exists( $paths['queue_file'] ) ) {
+			if ( $fs ) {
+				$fs->move( $legacy_queue, $paths['queue_file'], false );
+			}
+		} elseif ( $fs ) {
+			$legacy_contents  = (string) $fs->get_contents( $legacy_queue );
+			$current_contents = (string) $fs->get_contents( $paths['queue_file'] );
+			if ( '' !== trim( $legacy_contents ) ) {
+				$merged = rtrim( $current_contents, "\r\n" );
+				$merged = '' !== $merged ? $merged . "\n" . ltrim( $legacy_contents, "\r\n" ) : $legacy_contents;
+				$fs->put_contents( $paths['queue_file'], $merged, FS_CHMOD_FILE );
+			}
+			wp_delete_file( $legacy_queue );
+		}
+	}
+
+	foreach ( array( $legacy_config, $legacy_status, $legacy_scan ) as $legacy_file ) {
+		if ( file_exists( $legacy_file ) ) {
+			wp_delete_file( $legacy_file );
+		}
+	}
+
+	if ( is_dir( $legacy_remote_tmp ) && $fs ) {
+		$items = $fs->dirlist( $legacy_remote_tmp, true, false );
+		if ( is_array( $items ) && empty( $items ) ) {
+			$fs->rmdir( $legacy_remote_tmp, false );
+		}
+	}
+
+	return true;
+}
+
+/**
+ * Resolve a relative upload path strictly within the WordPress uploads base directory.
+ *
+ * Rejects path traversal segments, NUL bytes, backslashes, and symlink escapes outside uploads basedir.
+ *
+ * @param string $rel_path   Relative file path inside uploads.
+ * @param bool   $must_exist Whether the target file must already exist on disk.
+ * @return string Absolute normalized path inside uploads basedir, or empty string if unsafe/invalid.
+ */
+function svopt_resolve_upload_path( $rel_path, $must_exist = true ) {
+	if ( ! is_string( $rel_path ) || '' === $rel_path || false !== strpos( $rel_path, "\0" ) || false !== strpos( $rel_path, '\\' ) ) {
+		return '';
+	}
+
+	$clean = ltrim( $rel_path, '/' );
+	if ( '' === $clean || preg_match( '#(^|/)\.\.(/|$)#', $clean ) || preg_match( '#^[a-zA-Z]:#', $clean ) || preg_match( '#(^|/)(\.svopt|\.svopt-remote-tmp)(/|$)#', $clean ) ) {
+		return '';
+	}
+
+	$paths     = svopt_get_upload_paths();
+	$real_base = realpath( $paths['basedir'] );
+	if ( false === $real_base ) {
+		return '';
+	}
+
+	$protected_prefixes = array(
+		$real_base . DIRECTORY_SEPARATOR . '.svopt',
+		$real_base . DIRECTORY_SEPARATOR . '.svopt-remote-tmp',
+	);
+
+	$is_protected_real = function ( $resolved ) use ( $protected_prefixes ) {
+		foreach ( $protected_prefixes as $prefix ) {
+			if ( $resolved === $prefix || 0 === strpos( $resolved, $prefix . DIRECTORY_SEPARATOR ) ) {
+				return true;
+			}
+		}
+		return false;
+	};
+
+	$candidate = $paths['basedir'] . '/' . $clean;
+	if ( $must_exist ) {
+		$real_target = realpath( $candidate );
+		if ( false === $real_target || 0 !== strpos( $real_target, $real_base . DIRECTORY_SEPARATOR ) || $is_protected_real( $real_target ) ) {
+			return '';
+		}
+		return $real_target;
+	}
+
+	if ( file_exists( $candidate ) || is_link( $candidate ) ) {
+		$real_target = realpath( $candidate );
+		if ( false === $real_target || 0 !== strpos( $real_target, $real_base . DIRECTORY_SEPARATOR ) || $is_protected_real( $real_target ) ) {
+			return '';
+		}
+	}
+
+	$dir_probe = dirname( $candidate );
+	while ( ! is_dir( $dir_probe ) ) {
+		$parent = dirname( $dir_probe );
+		if ( $parent === $dir_probe ) {
+			return '';
+		}
+		$dir_probe = $parent;
+	}
+
+	$real_parent = realpath( $dir_probe );
+	if ( false === $real_parent ) {
+		return '';
+	}
+
+	if ( ( $real_parent !== $real_base && 0 !== strpos( $real_parent, $real_base . DIRECTORY_SEPARATOR ) ) || $is_protected_real( $real_parent ) ) {
+		return '';
+	}
+
+	return $candidate;
 }
 
 /**
@@ -364,6 +541,9 @@ function svopt_activate_plugin() {
 		add_option( SVOPT_OPTION_KEY, svopt_get_default_settings() );
 	}
 
+	$job_queue = new SVOPT_Job_Queue();
+	$job_queue->maybe_install_table();
+
 	SVOPT_Admin_Settings::write_config_file( svopt_get_settings() );
 
 	if ( ! wp_next_scheduled( SVOPT_CRON_HOOK ) ) {
@@ -385,15 +565,22 @@ register_deactivation_hook( SVOPT_PLUGIN_FILE, 'svopt_deactivate_plugin' );
  */
 function svopt_init_plugin() {
 	$poster_manager = new SVOPT_Poster_Manager();
-	$upload_handler = new SVOPT_Upload_Handler();
-	$meta_sync      = new SVOPT_Meta_Sync( $poster_manager );
+	$job_queue      = new SVOPT_Job_Queue();
+	$meta_sync      = new SVOPT_Meta_Sync( $poster_manager, $job_queue );
+	$upload_handler = new SVOPT_Upload_Handler( $job_queue, $meta_sync );
+	$remote_api     = new SVOPT_Remote_API( $job_queue, $meta_sync );
 	$editor_sync    = new SVOPT_Editor_Sync( $meta_sync );
-	$admin_settings = new SVOPT_Admin_Settings( $meta_sync );
+	$admin_settings = new SVOPT_Admin_Settings( $meta_sync, $job_queue );
 
 	$upload_handler->init();
 	$poster_manager->init();
 	$meta_sync->init();
+	$remote_api->init();
 	$editor_sync->init();
 	$admin_settings->init();
+
+	if ( defined( 'WP_CLI' ) && WP_CLI && class_exists( 'SVOPT_CLI_Commands' ) ) {
+		WP_CLI::add_command( 'svopt', new SVOPT_CLI_Commands( $meta_sync, $job_queue ) );
+	}
 }
 add_action( 'plugins_loaded', 'svopt_init_plugin' );

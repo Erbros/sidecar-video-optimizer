@@ -2,6 +2,10 @@
 	max-width: 980px;
 }
 
+.svopt-dashboard-wrap [hidden] {
+	display: none !important;
+}
+
 .svopt-live-banner {
 	display: flex;
 	align-items: center;
@@ -194,6 +198,20 @@
 	border: 1px solid #e6d394;
 }
 
+.svopt-badge-failed {
+	background: #fcf0f1;
+	color: #8a2424;
+	border: 1px solid #f0b8bc;
+}
+
+.svopt-media-error {
+	margin-top: 3px;
+	font-size: 11px;
+	color: #b32d2e;
+	line-height: 1.3;
+	word-break: break-word;
+}
+
 .svopt-badge-untracked {
 	background: #f0f0f1;
 	color: #50575e;
@@ -363,4 +381,105 @@
 .svopt-media-meta code {
 	font-size: 11px;
 	padding: 1px 4px;
+}
+
+.svopt-mode-list {
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	max-width: 760px;
+}
+
+.svopt-mode-option {
+	display: flex;
+	align-items: flex-start;
+	gap: 10px;
+	padding: 12px 14px;
+	background: #fff;
+	border: 1px solid #dcdcde;
+	border-radius: 6px;
+}
+
+.svopt-mode-option input[type="radio"] {
+	margin-top: 3px;
+}
+
+.svopt-mode-copy {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+
+.svopt-mode-desc {
+	margin: 0;
+}
+
+.svopt-remote-card {
+	max-width: 980px;
+	margin-bottom: 18px;
+	padding: 16px 20px;
+}
+
+.svopt-secret-row {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.svopt-regenerate-form {
+	margin-top: 8px;
+}
+
+.svopt-secret-once-notice {
+	padding: 10px 12px;
+	background: #fcf9e8;
+	border: 1px solid #dba617;
+	border-left-width: 4px;
+	border-radius: 4px;
+	max-width: 660px;
+}
+
+.svopt-secret-once-warning {
+	margin: 0 0 8px;
+	color: #1d2327;
+}
+
+.svopt-secret-status code {
+	display: inline-block;
+	padding: 4px 8px;
+	font-size: 12px;
+}
+
+.svopt-compose-snippet {
+	max-width: 660px;
+	font-size: 12px;
+	line-height: 1.45;
+}
+
+.svopt-recent-header {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin-bottom: 10px;
+}
+
+.svopt-recent-header .title {
+	margin: 0;
+}
+
+.svopt-activity-footer {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	margin-top: 12px;
+}
+
+.svopt-activity-count {
+	font-size: 12px;
+	color: #646970;
 }

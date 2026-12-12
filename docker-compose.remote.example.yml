@@ -1,0 +1,37 @@
+services:
+  sidecar-video-optimizer:
+    # Multi-arch image (linux/amd64 + linux/arm64):
+    # Runs as a pull-based remote worker with ZERO open ports required on your NAS/server.
+    image: ghcr.io/erbros/sidecar-video-optimizer:latest
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Intel Quick Sync / AMD Radeon VAAPI hardware acceleration (Linux hosts with /dev/dri).
+    # Remove or comment out the `devices` block on ARM64 / CPU-only / NVIDIA-only hosts.
+    devices:
+      - /dev/dri:/dev/dri
+    # For NVIDIA NVENC hardware encoding, install NVIDIA Container Toolkit and uncomment:
+    # gpus: all
+    environment:
+      MODE: remote
+      ENABLE_VAAPI: "true"
+      VAAPI_DEVICE: /dev/dri/renderD128
+      ENABLE_NVENC: "auto"
+      CPU_CORES: "0,1"
+      NICE_LEVEL: 19
+
+      # Single-site configuration (copy URL & secret from WP Settings -> Sidecar Video Optimizer):
+      WP_URL: https://example.com
+      WP_SECRET: ${WP_SECRET}
+
+      # Optional: poll additional WordPress sites from this same GPU worker container:
+      # WP_SITE_1_URL: https://second-site.example
+      # WP_SITE_1_SECRET: ${WP_SITE_1_SECRET}
+      # WP_SITE_2_URL: https://third-site.example
+      # WP_SITE_2_SECRET_FILE: /run/secrets/wp_site_2_secret
+
+      # Optional tuning:
+      # POLL_INTERVAL: 15
+      # POLL_IDLE_INTERVAL: 45
+      # CHUNK_SIZE_MB: 5
+      # ALLOW_INSECURE_HTTP: "false" # Set "true" only on private LAN or VPN HTTP setups

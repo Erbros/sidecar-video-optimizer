@@ -9,11 +9,13 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 mkdir -p "$TEST_DIR/2026/12"
 
 export UPLOADS_DIR="$TEST_DIR"
-export CONFIG_FILE="$TEST_DIR/.sidecar-video-optimizer-config.json"
-export QUEUE_FILE="$TEST_DIR/.sidecar-video-optimizer.queue"
-export PROCESSED_LOG="$TEST_DIR/.sidecar-video-optimizer-processed.log"
-export STATUS_FILE="$TEST_DIR/.sidecar-video-optimizer-status.json"
-export SCAN_TRIGGER_FILE="$TEST_DIR/.sidecar-video-optimizer.scan"
+export STATE_DIR="$TEST_DIR/.svopt"
+mkdir -p "$STATE_DIR"
+export CONFIG_FILE="$STATE_DIR/config.json"
+export QUEUE_FILE="$STATE_DIR/queue"
+export PROCESSED_LOG="$STATE_DIR/processed.log"
+export STATUS_FILE="$STATE_DIR/status.json"
+export SCAN_TRIGGER_FILE="$STATE_DIR/scan"
 export ENABLE_VAAPI=false
 export SETTLE_SECONDS=0
 export LOG_LEVEL=debug
@@ -52,6 +54,14 @@ file_size_bytes() {
   wc -c < "$1" | tr -d ' '
 }
 
+file_mtime_epoch() {
+  if stat -c '%Y' "$1" >/dev/null 2>&1; then
+    stat -c '%Y' "$1"
+  else
+    stat -f '%m' "$1"
+  fi
+}
+
 # Case A: Full-range MOV (major_brand=qt) with mono 44.1kHz audio + 90deg rotation -> portrait
 RAW_A="$TEST_DIR/raw_a.mov"
 CASE_A="$TEST_DIR/2026/12/case_a.mp4"
@@ -82,7 +92,8 @@ test "$A_H" -gt "$A_W"
 test "$(printf '%s' "$PROBE_A" | jq -r '.format.tags.comment // ""')" = "wp-optimized"
 test -s "$TEST_DIR/2026/12/case_a-poster.jpg"
 SIZE_A="$(file_size_bytes "$CASE_A")"
-grep -Fxq -- "2026/12/case_a.mp4|${SIZE_A}" "$PROCESSED_LOG"
+MTIME_A="$(file_mtime_epoch "$CASE_A")"
+grep -Fxq -- "2026/12/case_a.mp4|${SIZE_A}|${MTIME_A}" "$PROCESSED_LOG"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .source_codec)" = "h264"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r '.original_size // 0')" -gt 0
@@ -133,7 +144,8 @@ test "$(printf '%s' "$PROBE_E" | jq -r '[.streams[] | select(.codec_type=="video
 test "$(printf '%s' "$PROBE_E" | jq -r '[.streams[] | select(.codec_type=="video")][0].color_space')" = "bt709"
 test -s "$TEST_DIR/2026/12/The Best Bodø⧸Glimt Goals (2023-25) [b-rT4kF-Vk0]-poster.jpg"
 SIZE_E="$(file_size_bytes "$CASE_E")"
-grep -Fxq -- "2026/12/The Best Bodø⧸Glimt Goals (2023-25) [b-rT4kF-Vk0].mp4|${SIZE_E}" "$PROCESSED_LOG"
+MTIME_E="$(file_mtime_epoch "$CASE_E")"
+grep -Fxq -- "2026/12/The Best Bodø⧸Glimt Goals (2023-25) [b-rT4kF-Vk0].mp4|${SIZE_E}|${MTIME_E}" "$PROCESSED_LOG"
 
 BEFORE_QE="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
 "$WATCH_SCRIPT" --process-once "$CASE_E"
@@ -148,11 +160,24 @@ AFTER_QF="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
 test "$AFTER_QF" -eq "$((BEFORE_QF + 1))"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
 test "$(file_size_bytes "$CASE_A")" = "$SIZE_A"
-grep -Fxq -- "2026/12/case_a.mp4|${SIZE_A}" "$PROCESSED_LOG"
+MTIME_A="$(file_mtime_epoch "$CASE_A")"
+grep -Fxq -- "2026/12/case_a.mp4|${SIZE_A}|${MTIME_A}" "$PROCESSED_LOG"
 
 "$WATCH_SCRIPT" --process-once "$CASE_A"
 AFTER_QF2="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
 test "$AFTER_QF" = "$AFTER_QF2"
+
+# Simulate delete + re-upload of same path & byte size with a newer mtime -> must re-process
+OLD_MTIME_D="$(file_mtime_epoch "$CASE_D")"
+NEW_MTIME_D="$((OLD_MTIME_D + 5))"
+touch -d "@${NEW_MTIME_D}" "$CASE_D" 2>/dev/null || touch -t "$(date -r "$NEW_MTIME_D" '+%Y%m%d%H%M.%S')" "$CASE_D"
+BEFORE_MTIME_TEST="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
+"$WATCH_SCRIPT" --process-once "$CASE_D"
+AFTER_MTIME_TEST="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
+test "$AFTER_MTIME_TEST" -eq "$((BEFORE_MTIME_TEST + 1))"
+SIZE_D="$(file_size_bytes "$CASE_D")"
+CUR_MTIME_D="$(file_mtime_epoch "$CASE_D")"
+grep -Fxq -- "2026/12/compliant_silent.mp4|${SIZE_D}|${CUR_MTIME_D}" "$PROCESSED_LOG"
 
 # Case G: Pre-existing .mov attachment -> transcodes to .mp4 with source_rel_path, and --force-sync re-syncs without re-encoding
 CASE_G_MOV="$TEST_DIR/2026/12/legacy_clip.mov"
@@ -245,7 +270,8 @@ mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
 test "$(file_size_bytes "$CASE_J1")" = "$SIZE_J1_ORIG"
 test -s "$TEST_DIR/2026/12/already_compact-poster.jpg"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
-grep -Fxq -- "2026/12/already_compact.mp4|${SIZE_J1_ORIG}" "$PROCESSED_LOG"
+MTIME_J1="$(file_mtime_epoch "$CASE_J1")"
+grep -Fxq -- "2026/12/already_compact.mp4|${SIZE_J1_ORIG}|${MTIME_J1}" "$PROCESSED_LOG"
 
 echo "Case J2: Size guard uses lossless H.264 copy remux for .mov with compatible video stream when re-encode bloats..."
 CASE_J2_MOV="$TEST_DIR/2026/12/copy_fallback.mov"
@@ -329,5 +355,184 @@ test ! -e "$ORPHAN_1"
 test ! -e "$ORPHAN_2"
 test ! -e "$ORPHAN_3"
 test -s "$CASE_K_MISSED"
+
+echo "Case L: Mock NVIDIA NVENC and AMD VAAPI hardware detection, command invocation, and fallback..."
+REAL_FFMPEG="$(command -v ffmpeg)"
+MOCK_BIN="$TEST_DIR/mock-bin"
+mkdir -p "$MOCK_BIN"
+MOCK_LOG="$TEST_DIR/mock-ffmpeg.log"
+
+cat > "$MOCK_BIN/vainfo" <<'EOF'
+#!/usr/bin/env bash
+echo "libva info: VA-API version 1.18.0"
+echo "vainfo: Driver version: Mesa Gallium driver 23.2.1 for AMD Radeon Graphics (radeonsi, gfx1030, LLVM 15.0.7)"
+EOF
+chmod +x "$MOCK_BIN/vainfo"
+
+cat > "$MOCK_BIN/ffmpeg" <<EOF
+#!/usr/bin/env bash
+args="\$*"
+if [[ "\$args" == *"-encoders"* ]]; then
+  "$REAL_FFMPEG" -hide_banner -encoders
+  echo " V..... h264_nvenc           NVIDIA NVENC H.264 encoder (codec h264)"
+  exit 0
+fi
+if [[ "\$args" == *"-c:v h264_nvenc"* ]] && [[ "\$args" == *"-f null"* ]]; then
+  if [ "\${MOCK_NVENC_PROBE_OK:-true}" = "true" ]; then
+    exit 0
+  fi
+  exit 1
+fi
+if [[ "\$args" == *"-c:v h264_nvenc"* ]]; then
+  printf 'NVENC:%s\n' "\$args" >> "$MOCK_LOG"
+  if [ "\${MOCK_NVENC_ENCODE_OK:-true}" != "true" ]; then
+    exit 1
+  fi
+  rewritten=()
+  for tok in "\$@"; do
+    if [ "\$tok" = "h264_nvenc" ]; then
+      rewritten+=("libx264")
+    elif [ "\$tok" = "p4" ]; then
+      rewritten+=("ultrafast")
+    elif [ "\$tok" = "vbr" ]; then
+      rewritten+=("-crf")
+      continue
+    elif [ "\$tok" = "-rc" ]; then
+      continue
+    elif [ "\$tok" = "-cq" ]; then
+      continue
+    else
+      rewritten+=("\$tok")
+    fi
+  done
+  exec "$REAL_FFMPEG" "\${rewritten[@]}"
+fi
+if [[ "\$args" == *"h264_vaapi"* ]]; then
+  printf 'VAAPI[drv=%s]:%s\n' "\${LIBVA_DRIVER_NAME:-}" "\$args" >> "$MOCK_LOG"
+  exit 1
+fi
+if [[ "\$args" == *"libx264"* ]]; then
+  printf 'CPU:%s\n' "\$args" >> "$MOCK_LOG"
+fi
+exec "$REAL_FFMPEG" "\$@"
+EOF
+chmod +x "$MOCK_BIN/ffmpeg"
+
+MOCK_DRI="$TEST_DIR/mock-renderD128"
+: > "$MOCK_DRI"
+
+CASE_L_BASE="$TEST_DIR/2026/12/gpu_source.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+    -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=2" \
+    -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" \
+    -c:v libx264 -preset ultrafast -crf 8 -pix_fmt yuv420p -c:a aac -ac 1 -ar 44100 -b:a 96k \
+    -f mp4 "$CASE_L_BASE"
+
+jq '. + {"max_bitrate": 500000, "prefer_vaapi": true}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+
+# L1: NVENC available -> uses h264_nvenc and reports HW label "NVIDIA NVENC"
+CASE_L1="$TEST_DIR/2026/12/nvenc_case.mp4"
+cp "$CASE_L_BASE" "$CASE_L1"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=true ENABLE_VAAPI=false MOCK_NVENC_PROBE_OK=true MOCK_NVENC_ENCODE_OK=true \
+    "$WATCH_SCRIPT" --process-once "$CASE_L1"
+grep -q '^NVENC:' "$MOCK_LOG"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "h264_nvenc"
+test "$(jq -r .hw_accel_label "$STATUS_FILE")" = "NVIDIA NVENC"
+test "$(jq -r .nvenc_available "$STATUS_FILE")" = "true"
+
+# L2: NVENC encode fails -> automatically falls back to CPU libx264
+CASE_L2="$TEST_DIR/2026/12/nvenc_fallback.mp4"
+cp "$CASE_L_BASE" "$CASE_L2"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=true ENABLE_VAAPI=false MOCK_NVENC_PROBE_OK=true MOCK_NVENC_ENCODE_OK=false \
+    "$WATCH_SCRIPT" --process-once "$CASE_L2"
+grep -q '^NVENC:' "$MOCK_LOG"
+grep -q '^CPU:' "$MOCK_LOG"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "libx264"
+
+# L3: AMD VAAPI detected via vainfo -> labels AMD VAAPI and skips Intel-only i965 fallback before CPU fallback
+CASE_L3="$TEST_DIR/2026/12/amd_vaapi_case.mp4"
+cp "$CASE_L_BASE" "$CASE_L3"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=false ENABLE_VAAPI=true VAAPI_DEVICE="$MOCK_DRI" \
+    "$WATCH_SCRIPT" --process-once "$CASE_L3"
+grep -q '^VAAPI\[drv=\]:' "$MOCK_LOG"
+if grep -q '^VAAPI\[drv=i965\]:' "$MOCK_LOG"; then
+    echo "ERROR: Intel-only i965 driver should not be retried on AMD VAAPI"
+    exit 1
+fi
+grep -q '^CPU:' "$MOCK_LOG"
+test "$(jq -r .vaapi_vendor "$STATUS_FILE")" = "amd"
+test "$(jq -r .hw_accel_label "$STATUS_FILE")" = "AMD VAAPI"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "libx264"
+
+# L4: Low-res (320x240) high-bitrate MJPEG scales GPU VBR average target gently instead of 4.5 Mbps
+jq '. + {"transcode_max_bitrate": 6000000}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+CASE_L4="$TEST_DIR/2026/12/lowres_mjpeg.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+    -f lavfi -i "testsrc2=size=320x240:rate=30:duration=2" \
+    -c:v mjpeg -q:v 2 -f mp4 "$CASE_L4"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=true ENABLE_VAAPI=false MOCK_NVENC_PROBE_OK=true MOCK_NVENC_ENCODE_OK=true \
+    "$WATCH_SCRIPT" --process-once "$CASE_L4"
+L4_BV="$(sed -n 's/.*-b:v \([0-9]*\).*/\1/p' "$MOCK_LOG" | head -n 1)"
+test -n "$L4_BV"
+test "$L4_BV" -ge 500000
+test "$L4_BV" -le 1200000
+
+echo "Case M: Protocol whitelist blocks external/local file references disguised as .mp4..."
+CASE_M_FAKE="$TEST_DIR/2026/12/evil_playlist.mp4"
+BEFORE_QM="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
+cat > "$CASE_M_FAKE" <<'EOF'
+#EXTM3U
+#EXT-X-VERSION:3
+#EXT-X-TARGETDURATION:10
+#EXTINF:10.0,
+http://127.0.0.1:9/ssrf-test.ts
+#EXTINF:10.0,
+file:///etc/passwd
+#EXT-X-ENDLIST
+EOF
+if ffmpeg -nostdin -v error -protocol_whitelist file,pipe -i "$CASE_M_FAKE" -f null - 2>/dev/null; then
+    echo "ERROR: Direct ffmpeg -protocol_whitelist file,pipe should reject disallowed playlist protocols"
+    exit 1
+fi
+"$WATCH_SCRIPT" --process-once "$CASE_M_FAKE" || true
+AFTER_QM="$(wc -l < "$QUEUE_FILE" | tr -d ' ')"
+test "$BEFORE_QM" = "$AFTER_QM"
+
+echo "Case N: Legacy dotfile migration and .svopt pruning during scan..."
+CASE_N_DIR="$(mktemp -d)"
+mkdir -p "$CASE_N_DIR/2026/12" "$CASE_N_DIR/.svopt/remote-tmp"
+cat > "$CASE_N_DIR/.svopt/config.json" <<'EOF'
+{"enabled":true,"allowed_extensions":["mp4"]}
+EOF
+printf '%s\n' "2026/12/legacy.mp4|1234|1700000000" > "$CASE_N_DIR/.sidecar-video-optimizer-processed.log"
+printf '%s\n' '{"rel_path":"2026/12/legacy.mp4","status":"transcoded"}' > "$CASE_N_DIR/.sidecar-video-optimizer.queue"
+printf '%s\n' "{}" > "$CASE_N_DIR/.sidecar-video-optimizer-status.json"
+: > "$CASE_N_DIR/.svopt/scan"
+# Fake .mp4 inside .svopt/remote-tmp must be ignored/pruned, not queued/processed
+cp "$CASE_L_BASE" "$CASE_N_DIR/.svopt/remote-tmp/staged.mp4"
+UPLOADS_DIR="$CASE_N_DIR" \
+STATE_DIR="$CASE_N_DIR/.svopt" \
+CONFIG_FILE="$CASE_N_DIR/.svopt/config.json" \
+QUEUE_FILE="$CASE_N_DIR/.svopt/queue" \
+PROCESSED_LOG="$CASE_N_DIR/.svopt/processed.log" \
+STATUS_FILE="$CASE_N_DIR/.svopt/status.json" \
+SCAN_TRIGGER_FILE="$CASE_N_DIR/.svopt/scan" \
+    "$WATCH_SCRIPT" --process-scan-trigger
+test -f "$CASE_N_DIR/.svopt/processed.log"
+grep -q '2026/12/legacy.mp4' "$CASE_N_DIR/.svopt/processed.log"
+test ! -e "$CASE_N_DIR/.sidecar-video-optimizer-processed.log"
+test -f "$CASE_N_DIR/.svopt/queue"
+grep -q '2026/12/legacy.mp4' "$CASE_N_DIR/.svopt/queue"
+test ! -e "$CASE_N_DIR/.sidecar-video-optimizer.queue"
+test ! -e "$CASE_N_DIR/.sidecar-video-optimizer-status.json"
+# Confirm staged.mp4 in .svopt/remote-tmp was never added to queue or processed.log
+test "$(wc -l < "$CASE_N_DIR/.svopt/queue" | tr -d ' ')" -eq 1
+rm -rf "$CASE_N_DIR"
 
 echo "CI_SMOKE_TEST_PASSED"

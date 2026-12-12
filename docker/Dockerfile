@@ -14,6 +14,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
         util-linux \
         coreutils \
         procps \
+        python3 \
         ca-certificates \
         libva2 \
         libva-drm2 \
@@ -26,19 +27,28 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     fi \
     && rm -rf /var/lib/apt/lists/*
 
-COPY entrypoint.sh watch-videos.sh /usr/local/bin/
+COPY entrypoint.sh watch-videos.sh remote-worker.py /usr/local/bin/
 
-ENV PUID=33 \
+ENV MODE=local \
+    PUID=33 \
     PGID=33 \
     UPLOADS_DIR=/uploads \
-    CONFIG_FILE=/uploads/.sidecar-video-optimizer-config.json \
-    QUEUE_FILE=/uploads/.sidecar-video-optimizer.queue \
-    PROCESSED_LOG=/uploads/.sidecar-video-optimizer-processed.log \
-    STATUS_FILE=/uploads/.sidecar-video-optimizer-status.json \
-    SCAN_TRIGGER_FILE=/uploads/.sidecar-video-optimizer.scan \
+    WORK_DIR=/tmp/svopt-work \
+    CONFIG_FILE=/uploads/.svopt/config.json \
+    QUEUE_FILE=/uploads/.svopt/queue \
+    PROCESSED_LOG=/uploads/.svopt/processed.log \
+    STATUS_FILE=/uploads/.svopt/status.json \
+    SCAN_TRIGGER_FILE=/uploads/.svopt/scan \
     HEARTBEAT_INTERVAL=15 \
+    POLL_INTERVAL=15 \
+    POLL_IDLE_INTERVAL=45 \
+    CHUNK_SIZE_MB=5 \
+    ALLOW_INSECURE_HTTP=false \
+    WORKER_ID="" \
     VAAPI_DEVICE=/dev/dri/renderD128 \
     ENABLE_VAAPI=true \
+    ENABLE_NVENC=auto \
+    NVENC_PRESET=p4 \
     VAAPI_STALL_SECONDS=30 \
     CPU_CORES="" \
     NICE_LEVEL=19 \
@@ -57,7 +67,7 @@ ENV PUID=33 \
     LOG_LEVEL=info
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD pgrep -f watch-videos.sh >/dev/null || exit 1
+    CMD pgrep -f 'watch-videos\.sh|remote-worker\.py' >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["/usr/local/bin/watch-videos.sh"]
