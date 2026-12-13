@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.1.0
+Stable tag: 2.1.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -70,6 +70,9 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are marked as `pending` (and queued in WordPress in Remote Mode) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 2.1.1 =
+* Preserved existing custom Featured Images / poster thumbnails assigned to video attachments instead of overwriting them (skips poster extraction in Remote Mode and removes unused auto-extracted `-poster.jpg` files in Local Mode).
 
 = 2.1.0 =
 * Simplified Docker container configuration by removing all plugin-managed video, encoding, poster, and startup scan settings as well as internal tuning knobs from container ENV variables; WordPress Settings is now the sole source of truth for transcoding behavior.

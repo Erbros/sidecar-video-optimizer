@@ -684,10 +684,31 @@ class SVOPT_Meta_Sync {
 		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
 		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
 
-		// Register poster if present.
-		$poster_id = 0;
+		// Preserve an existing custom Featured Image on the video attachment; otherwise register the generated poster.
+		$existing_thumb_id  = (int) get_post_thumbnail_id( $attachment_id );
+		$has_existing_thumb = ( $existing_thumb_id > 0 && 'attachment' === get_post_type( $existing_thumb_id ) );
+		$poster_id          = 0;
+
 		if ( ! empty( $job['poster_rel_path'] ) ) {
-			$poster_id = $this->poster_manager->register_poster( $attachment_id, (string) $job['poster_rel_path'] );
+			$job_poster_rel = ltrim( str_replace( '\\', '/', (string) $job['poster_rel_path'] ), '/' );
+			if ( $has_existing_thumb ) {
+				$existing_thumb_file = ltrim( str_replace( '\\', '/', (string) get_post_meta( $existing_thumb_id, '_wp_attached_file', true ) ), '/' );
+				if ( $existing_thumb_file !== $job_poster_rel ) {
+					$poster_id = $existing_thumb_id;
+					if ( $this->find_attachment_id_by_rel_path( $job_poster_rel ) <= 0 ) {
+						$unused_poster_abs = svopt_resolve_upload_path( $job_poster_rel, true );
+						if ( '' !== $unused_poster_abs ) {
+							wp_delete_file( $unused_poster_abs );
+						}
+					}
+				} else {
+					$poster_id = $this->poster_manager->register_poster( $attachment_id, $job_poster_rel );
+				}
+			} else {
+				$poster_id = $this->poster_manager->register_poster( $attachment_id, $job_poster_rel );
+			}
+		} elseif ( $has_existing_thumb ) {
+			$poster_id = $existing_thumb_id;
 		}
 
 		// Sync featured image on referencing posts without mutating saved post_content.

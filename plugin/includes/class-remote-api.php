@@ -487,9 +487,17 @@ class SVOPT_Remote_API {
 				}
 			}
 
+			$cand_att_id         = (int) $candidate['attachment_id'];
+			$existing_thumb_id   = $cand_att_id > 0 ? (int) get_post_thumbnail_id( $cand_att_id ) : 0;
+			$has_existing_poster = ( $existing_thumb_id > 0 && 'attachment' === get_post_type( $existing_thumb_id ) );
+			$job_cfg             = $cfg;
+			if ( $has_existing_poster ) {
+				$job_cfg['generate_poster'] = false;
+			}
+
 			$job = array(
 				'id'                => (int) $candidate['id'],
-				'attachment_id'     => (int) $candidate['attachment_id'],
+				'attachment_id'     => $cand_att_id,
 				'rel_path'          => $rel_path,
 				'filename'          => basename( $rel_path ),
 				'filesize'          => $filesize,
@@ -500,7 +508,7 @@ class SVOPT_Remote_API {
 				'duration'          => $duration,
 				'download_route'    => '/' . self::REST_NAMESPACE . '/worker/jobs/' . (int) $candidate['id'] . '/download',
 				'max_chunk_bytes'   => $chunk_cap,
-				'settings'          => $cfg,
+				'settings'          => $job_cfg,
 			);
 			break;
 		}
@@ -928,8 +936,12 @@ class SVOPT_Remote_API {
 			return new WP_Error( 'svopt_source_missing', __( 'Fast-path source file no longer exists.', 'sidecar-video-optimizer' ), array( 'status' => 404 ) );
 		}
 
+		$att_id              = (int) ( $job['attachment_id'] ?? 0 );
+		$existing_thumb_id   = $att_id > 0 ? (int) get_post_thumbnail_id( $att_id ) : 0;
+		$has_existing_poster = ( $existing_thumb_id > 0 && 'attachment' === get_post_type( $existing_thumb_id ) );
+
 		$poster_rel_path = '';
-		if ( ! empty( $params['poster_base64'] ) ) {
+		if ( ! $has_existing_poster && ! empty( $params['poster_base64'] ) ) {
 			$poster_raw = base64_decode( (string) $params['poster_base64'], true );
 			$poster_sha = strtolower( trim( (string) ( $params['poster_sha256'] ?? '' ) ) );
 

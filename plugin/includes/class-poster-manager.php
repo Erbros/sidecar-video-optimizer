@@ -53,6 +53,14 @@ class SVOPT_Poster_Manager {
 			return 0;
 		}
 
+		$existing_thumb_id = (int) get_post_thumbnail_id( $video_attachment_id );
+		if ( $existing_thumb_id > 0 && 'attachment' === get_post_type( $existing_thumb_id ) ) {
+			$existing_file = ltrim( str_replace( '\\', '/', (string) get_post_meta( $existing_thumb_id, '_wp_attached_file', true ) ), '/' );
+			if ( $existing_file !== $poster_rel_path ) {
+				return $existing_thumb_id;
+			}
+		}
+
 		$poster_id = $this->find_existing_poster_id( $video_attachment_id, $poster_rel_path );
 
 		if ( $poster_id <= 0 ) {

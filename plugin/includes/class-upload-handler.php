@@ -290,13 +290,15 @@ class SVOPT_Upload_Handler {
 			$can_fast  = ( 'wp_optimized_tag' === $precheck['reason'] ) || ( $is_remote && 'remote_bitrate_fast_path' === $precheck['reason'] );
 
 			if ( $can_fast ) {
-				$path_parts      = pathinfo( $abs_path );
-				$poster_abs      = $path_parts['dirname'] . '/' . $path_parts['filename'] . '-poster.jpg';
-				$poster_rel_path = ( file_exists( $poster_abs ) && (int) wp_filesize( $poster_abs ) > 0 )
+				$existing_thumb_id   = (int) get_post_thumbnail_id( $attachment_id );
+				$has_existing_poster = ( $existing_thumb_id > 0 && 'attachment' === get_post_type( $existing_thumb_id ) );
+				$path_parts          = pathinfo( $abs_path );
+				$poster_abs          = $path_parts['dirname'] . '/' . $path_parts['filename'] . '-poster.jpg';
+				$poster_rel_path     = ( ! $has_existing_poster && file_exists( $poster_abs ) && (int) wp_filesize( $poster_abs ) > 0 )
 					? ( '' !== dirname( $rel_path ) && '.' !== dirname( $rel_path ) ? dirname( $rel_path ) . '/' . basename( $poster_abs ) : basename( $poster_abs ) )
 					: '';
 
-				if ( ( empty( $settings['generate_poster'] ) || '' !== $poster_rel_path ) && $this->meta_sync ) {
+				if ( ( empty( $settings['generate_poster'] ) || '' !== $poster_rel_path || $has_existing_poster ) && $this->meta_sync ) {
 					clearstatcache( true, $abs_path );
 					$filesize = (int) wp_filesize( $abs_path );
 					$mtime    = (int) filemtime( $abs_path );
