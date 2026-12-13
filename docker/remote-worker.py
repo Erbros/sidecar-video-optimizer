@@ -909,9 +909,8 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
         if status == "transcoded":
             if not os.path.exists(out_abs_path):
                 raise RuntimeError(f"Expected transcoded file missing: {out_rel_path}")
-            configured_chunk = int(float(os.environ.get("CHUNK_SIZE_MB", "5")) * 1024 * 1024)
             server_cap = int(job.get("max_chunk_bytes") or DEFAULT_CHUNK_BYTES)
-            chunk_size = max(65536, min(configured_chunk, server_cap, DEFAULT_CHUNK_BYTES))
+            chunk_size = max(65536, min(server_cap, DEFAULT_CHUNK_BYTES))
 
             total_size = os.path.getsize(out_abs_path)
             chunk_total = max(1, int(math.ceil(total_size / float(chunk_size))))
@@ -1074,10 +1073,10 @@ def main():
         sys.exit(1)
 
     worker_id = resolve_worker_id()
-    work_dir = os.environ.get("WORK_DIR", DEFAULT_WORK_DIR)
+    work_dir = DEFAULT_WORK_DIR
     watch_script = os.environ.get("WATCH_SCRIPT", DEFAULT_WATCH_SCRIPT)
-    poll_active = max(3, int(os.environ.get("POLL_INTERVAL", DEFAULT_POLL_INTERVAL)))
-    poll_idle = max(poll_active, int(os.environ.get("POLL_IDLE_INTERVAL", DEFAULT_POLL_IDLE_INTERVAL)))
+    poll_active = DEFAULT_POLL_INTERVAL
+    poll_idle = DEFAULT_POLL_IDLE_INTERVAL
     started_at = int(time.time())
 
     os.makedirs(work_dir, exist_ok=True)

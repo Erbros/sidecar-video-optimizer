@@ -54,38 +54,23 @@ WordPress runs anywhere (shared hosting, managed VPS, cloud server) and your Doc
 
 ## Environment Variables
 
-Most video quality, dimension, format, and poster options are managed directly in WordPress (**Settings → Sidecar Video Optimizer**). The variables below configure the container itself (and serve as defaults when no WordPress config file is present):
+All video resolution, bitrate, quality (CRF/QP), audio bitrate, allowed format, poster generation, and startup scan options are configured exclusively in WordPress (**Settings → Sidecar Video Optimizer**).
+
+The container only accepts the minimal infrastructure, hardware, and Remote Mode connection variables below:
 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `MODE` | `local` | `local` (shared `/uploads` volume) or `remote` (pull-based HTTPS worker). |
 | `PUID` / `PGID` | `33` / `33` | UID/GID matching WordPress uploads ownership (`www-data` is `33:33`). |
-| `UPLOADS_DIR` | `/uploads` | Shared WordPress uploads mount path inside the container (`MODE=local`). |
-| `WORK_DIR` | `/tmp/svopt-work` | Temporary per-job scratch directory (`MODE=remote`). |
 | `WP_URL` / `WP_SECRET` | `""` | WordPress site URL and shared secret (`MODE=remote`; also supports `WP_SECRET_FILE`). |
 | `WP_SITE_N_URL` / `WP_SITE_N_SECRET` | `""` | Additional WordPress sites (`WP_SITE_1_URL`, etc.; also supports `*_SECRET_FILE`). |
-| `POLL_INTERVAL` / `POLL_IDLE_INTERVAL` | `15` / `45` | Active vs. idle queue polling intervals in seconds (`MODE=remote`). |
-| `CHUNK_SIZE_MB` | `5` | Max upload chunk size in MB (`MODE=remote`, auto-capped below PHP limits). |
 | `ALLOW_INSECURE_HTTP` | `false` | Allow plain `http://` in `MODE=remote` (for local development or private LAN/VPN testing only). |
-| `WORKER_ID` | `""` | Optional worker label shown in logs and WordPress status. |
-| `ENABLE_VAAPI` | `true` | Enable Intel / AMD VAAPI hardware acceleration when `/dev/dri` is mounted. |
+| `WORKER_ID` | `""` | Optional worker label shown in logs and WordPress status (`MODE=remote`). |
+| `ENABLE_VAAPI` | `true` | Allow Intel / AMD VAAPI hardware acceleration when `/dev/dri` is mounted. |
 | `VAAPI_DEVICE` | `/dev/dri/renderD128` | Render node path for VAAPI encoding. |
 | `ENABLE_NVENC` | `auto` | `auto` (use when NVIDIA GPU is exposed), `true`, or `false` for `h264_nvenc`. |
-| `NVENC_PRESET` | `p4` | FFmpeg `h264_nvenc` preset (`p1`–`p7`). |
-| `VAAPI_STALL_SECONDS` | `30` | Timeout before aborting a stalled GPU encode job and falling back. |
 | `CPU_CORES` | `""` | Optional `taskset -c` core pinning (e.g. `0,1`). |
 | `NICE_LEVEL` | `19` | Process `nice` priority for background encoding. |
-| `MAX_WIDTH` / `MAX_HEIGHT` | `1920` / `1080` | Default max landscape resolution (swapped automatically for portrait videos). |
-| `MAX_BITRATE` | `6000000` | Fast-path bitrate ceiling in bps (6.0 Mbps). |
-| `TRANSCODE_MAX_BITRATE` | `6000000` | Max target video bitrate ceiling in bps during transcoding (6.0 Mbps). |
-| `CRF` / `VAAPI_QP` | `23` / `24` | Quality targets for `libx264` CPU and GPU (`h264_vaapi` / `h264_nvenc`) encoding. |
-| `AUDIO_BITRATE` | `128k` | AAC audio bitrate (`96k`, `128k`, or `192k`). |
-| `ALLOWED_EXTENSIONS` | `mp4,mov,m4v,webm,mkv,avi,3gp,3g2,wmv,ogv,mpg,mpeg,flv` | Fallback comma-separated extensions (overridden by WordPress settings). |
-| `GENERATE_POSTER` | `true` | Extract `<name>-poster.jpg` thumbnail frames. |
-| `POSTER_POSITION_PERCENT` | `25` | Frame seek position percentage (`0–95`). |
-| `SCAN_EXISTING_ON_START` | `false` | Scan existing files in `/uploads` on container startup (overridden by WordPress settings). |
-| `SETTLE_SECONDS` | `2` | Wait time after file writes finish before probing (`MODE=local`). |
-| `HEARTBEAT_INTERVAL` | `15` | Status file update interval in seconds (`MODE=local`). |
 | `LOG_LEVEL` | `info` | Logging verbosity (`info` or `debug`). |
 
 ## Troubleshooting

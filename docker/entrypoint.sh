@@ -11,8 +11,8 @@ if [ "$MODE" != "local" ] && [ "$MODE" != "remote" ]; then
 fi
 PUID="${PUID:-33}"
 PGID="${PGID:-33}"
-UPLOADS_DIR="${UPLOADS_DIR:-/uploads}"
-WORK_DIR="${WORK_DIR:-/tmp/svopt-work}"
+UPLOADS_DIR="/uploads"
+WORK_DIR="/tmp/svopt-work"
 VAAPI_DEVICE="${VAAPI_DEVICE:-/dev/dri/renderD128}"
 
 log_info() {

@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.0
+Stable tag: 2.1.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,9 @@ Video uploads continue normally without errors. Newly uploaded videos are marked
 
 == Changelog ==
 
+= 2.1.0 =
+* Simplified Docker container configuration by removing all plugin-managed video, encoding, poster, and startup scan settings as well as internal tuning knobs from container ENV variables; WordPress Settings is now the sole source of truth for transcoding behavior.
+
 = 2.0.0 =
 * Added **Remote Worker Mode (`MODE=remote`)** so the Docker container and WordPress can run on separate servers or networks over HTTPS with HMAC-SHA256 + nonce replay protection, renewable database job leases, and chunked uploads.
 * Added multi-site worker support (`WP_SITE_N_URL` / `WP_SITE_N_SECRET` and `*_SECRET_FILE`).
@@ -86,6 +89,9 @@ Video uploads continue normally without errors. Newly uploaded videos are marked
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 2.1.0 =
+Transcoding, format, poster, and startup scan settings are now configured exclusively in WordPress Settings and no longer via Docker ENV variables (only host, hardware, logging, and remote connection ENV variables remain).
 
 = 2.0.0 =
 Local Sidecar users upgrading from 1.0.0 should update both the plugin and Docker container together. Internal state files automatically migrate to uploads/.svopt/ (Nginx users should deny access to that folder).

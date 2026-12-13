@@ -30,8 +30,6 @@ services:
       # WP_SITE_2_URL: https://third-site.example
       # WP_SITE_2_SECRET_FILE: /run/secrets/wp_site_2_secret
 
-      # Optional tuning:
-      # POLL_INTERVAL: 15
-      # POLL_IDLE_INTERVAL: 45
-      # CHUNK_SIZE_MB: 5
+      # Optional:
+      # WORKER_ID: ""
       # ALLOW_INSECURE_HTTP: "false" # Set "true" only on private LAN or VPN HTTP setups
