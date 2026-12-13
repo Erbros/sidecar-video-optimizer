@@ -39,19 +39,320 @@
 		return fallback;
 	}
 
-	function statusLabel( status ) {
+	function statusLabel( status, context ) {
 		switch ( status ) {
 			case 'transcoded':
 				return __( 'Optimized', 'sidecar-video-optimizer' );
 			case 'fast_path':
-				return __( 'Already Optimal', 'sidecar-video-optimizer' );
+				return context === 'media'
+					? __( 'Already optimal', 'sidecar-video-optimizer' )
+					: __( 'Already Optimal', 'sidecar-video-optimizer' );
 			case 'pending':
-				return __( 'Awaiting Sidecar', 'sidecar-video-optimizer' );
+				return context === 'media'
+					? __( 'Pending', 'sidecar-video-optimizer' )
+					: __( 'Awaiting Sidecar', 'sidecar-video-optimizer' );
 			case 'failed':
 				return __( 'Failed', 'sidecar-video-optimizer' );
 			default:
-				return __( 'Not Yet Processed', 'sidecar-video-optimizer' );
+				return context === 'media'
+					? __( 'Not optimized', 'sidecar-video-optimizer' )
+					: __( 'Not Yet Processed', 'sidecar-video-optimizer' );
 		}
+	}
+
+	var openConfirmState = null;
+
+	function hasOptimizeAck() {
+		try {
+			return window.sessionStorage.getItem( 'svopt_optimize_ack' ) === '1';
+		} catch ( e ) {
+			return false;
+		}
+	}
+
+	function setOptimizeAck() {
+		try {
+			window.sessionStorage.setItem( 'svopt_optimize_ack', '1' );
+		} catch ( e ) {
+			// Ignore storage restrictions.
+		}
+	}
+
+	function clearInlineConfirms( exceptCell ) {
+		var openBoxes = document.querySelectorAll( '.svopt-inline-confirm' );
+		Array.prototype.forEach.call( openBoxes, function ( box ) {
+			var parentCell = box.closest ? box.closest( '.svopt-status-cell' ) : box.parentNode;
+			if ( exceptCell && parentCell === exceptCell ) {
+				return;
+			}
+			box.parentNode.removeChild( box );
+			if ( parentCell ) {
+				var clickable = parentCell.querySelector( '.svopt-badge-clickable' );
+				if ( clickable ) {
+					clickable.setAttribute( 'aria-expanded', 'false' );
+				}
+			}
+		} );
+	}
+
+	function renderInlineConfirm( cell, mode ) {
+		clearInlineConfirms( cell );
+		var existing = cell.querySelector( '.svopt-inline-confirm' );
+		if ( existing ) {
+			existing.parentNode.removeChild( existing );
+		}
+
+		var ext = String( cell.getAttribute( 'data-svopt-ext' ) || '' ).toLowerCase();
+		var videoId = Number( cell.getAttribute( 'data-svopt-video-id' ) || 0 );
+		openConfirmState = { videoId: videoId, mode: mode };
+
+		var box = document.createElement( 'div' );
+		box.className = 'svopt-inline-confirm';
+
+		var msg = document.createElement( 'div' );
+		msg.className = 'svopt-inline-confirm-text';
+		if ( mode === 'recheck' ) {
+			msg.textContent = __(
+				'Re-check against current settings? Only re-encodes if this video exceeds your current resolution or bitrate limits.',
+				'sidecar-video-optimizer'
+			);
+		} else if ( ext && ext !== 'mp4' ) {
+			msg.textContent = sprintf(
+				/* translators: %s: source file extension */
+				__( 'Converts .%s to a web-optimized H.264 MP4 and replaces the original file in the background.', 'sidecar-video-optimizer' ),
+				ext
+			);
+		} else {
+			msg.textContent = __(
+				'Replaces the original file with a web-optimized H.264 MP4 in the background.',
+				'sidecar-video-optimizer'
+			);
+		}
+		box.appendChild( msg );
+
+		var actions = document.createElement( 'div' );
+		actions.className = 'svopt-inline-confirm-actions';
+
+		var confirmBtn = document.createElement( 'button' );
+		confirmBtn.type = 'button';
+		if ( mode === 'recheck' ) {
+			confirmBtn.className = 'button button-secondary button-small';
+			confirmBtn.setAttribute( 'data-svopt-action', 'confirm-recheck' );
+			confirmBtn.textContent = __( 'Force Re-check', 'sidecar-video-optimizer' );
+		} else {
+			confirmBtn.className = 'button button-primary button-small';
+			confirmBtn.setAttribute( 'data-svopt-action', 'confirm-optimize' );
+			confirmBtn.textContent = __( 'Confirm', 'sidecar-video-optimizer' );
+		}
+		actions.appendChild( confirmBtn );
+
+		var cancelBtn = document.createElement( 'button' );
+		cancelBtn.type = 'button';
+		cancelBtn.className = 'button-link svopt-inline-cancel';
+		cancelBtn.setAttribute( 'data-svopt-action', 'cancel-confirm' );
+		cancelBtn.textContent = __( 'Cancel', 'sidecar-video-optimizer' );
+		actions.appendChild( cancelBtn );
+
+		box.appendChild( actions );
+		cell.appendChild( box );
+
+		var clickable = cell.querySelector( '.svopt-badge-clickable' );
+		if ( clickable ) {
+			clickable.setAttribute( 'aria-expanded', 'true' );
+		}
+	}
+
+	function populateStatusCell( cell, opts ) {
+		var st = sanitizeClassToken( opts.status || 'untracked', 'untracked' );
+		var context = opts.context === 'media' ? 'media' : 'settings';
+		var ext = String( opts.ext || '' ).toLowerCase();
+		var videoId = Number( opts.id || 0 );
+
+		cell.className = 'svopt-status-cell';
+		cell.setAttribute( 'data-svopt-video-id', String( videoId ) );
+		cell.setAttribute( 'data-svopt-status', st );
+		cell.setAttribute( 'data-svopt-ext', ext );
+		cell.setAttribute( 'data-svopt-context', context );
+		cell.textContent = '';
+
+		var line = document.createElement( 'div' );
+		line.className = 'svopt-status-line';
+
+		if ( st === 'transcoded' || st === 'fast_path' ) {
+			var badgeBtn = document.createElement( 'button' );
+			badgeBtn.type = 'button';
+			badgeBtn.className = 'svopt-badge svopt-badge-' + st + ' svopt-badge-clickable';
+			badgeBtn.setAttribute( 'data-svopt-action', 'prompt-recheck' );
+			badgeBtn.title = __( 'Click to force re-check against current settings', 'sidecar-video-optimizer' );
+			badgeBtn.setAttribute( 'aria-expanded', 'false' );
+			badgeBtn.textContent = statusLabel( st, context );
+			line.appendChild( badgeBtn );
+		} else {
+			var badgeSpan = document.createElement( 'span' );
+			badgeSpan.className = 'svopt-badge svopt-badge-' + st;
+			badgeSpan.textContent = statusLabel( st, context );
+			line.appendChild( badgeSpan );
+
+			if ( st === 'untracked' ) {
+				var optBtn = document.createElement( 'button' );
+				optBtn.type = 'button';
+				optBtn.className = 'button button-small svopt-inline-action-btn';
+				optBtn.setAttribute( 'data-svopt-action', 'optimize' );
+				optBtn.textContent = __( 'Optimize', 'sidecar-video-optimizer' );
+				line.appendChild( optBtn );
+			} else if ( st === 'failed' ) {
+				var retryBtn = document.createElement( 'button' );
+				retryBtn.type = 'button';
+				retryBtn.className = 'button button-small svopt-inline-action-btn';
+				retryBtn.setAttribute( 'data-svopt-action', 'retry' );
+				retryBtn.textContent = __( 'Retry', 'sidecar-video-optimizer' );
+				line.appendChild( retryBtn );
+			}
+		}
+
+		cell.appendChild( line );
+
+		if ( st === 'failed' && opts.lastError ) {
+			var errDiv = document.createElement( 'div' );
+			errDiv.className = 'svopt-media-error';
+			errDiv.textContent = opts.lastError;
+			cell.appendChild( errDiv );
+		} else if ( opts.offlineQueued ) {
+			var offlineDiv = document.createElement( 'div' );
+			offlineDiv.className = 'svopt-offline-note';
+			offlineDiv.textContent = __( 'Queued — waiting for container', 'sidecar-video-optimizer' );
+			cell.appendChild( offlineDiv );
+		}
+
+		if (
+			openConfirmState &&
+			openConfirmState.videoId === videoId &&
+			( ( openConfirmState.mode === 'optimize' && st === 'untracked' ) ||
+				( openConfirmState.mode === 'recheck' && ( st === 'transcoded' || st === 'fast_path' ) ) )
+		) {
+			renderInlineConfirm( cell, openConfirmState.mode );
+		}
+	}
+
+	function initVideoActionControls( onAfterQueue ) {
+		document.addEventListener( 'click', function ( evt ) {
+			var targetEl = evt.target && evt.target.nodeType === 3 ? evt.target.parentElement : evt.target;
+			var actionBtn = targetEl && targetEl.closest ? targetEl.closest( '[data-svopt-action]' ) : null;
+			if ( ! actionBtn ) {
+				return;
+			}
+			var cell = actionBtn.closest( '.svopt-status-cell' );
+			if ( ! cell ) {
+				return;
+			}
+
+			evt.preventDefault();
+
+			var action = actionBtn.getAttribute( 'data-svopt-action' );
+			var videoId = Number( cell.getAttribute( 'data-svopt-video-id' ) || 0 );
+			var ext = String( cell.getAttribute( 'data-svopt-ext' ) || '' ).toLowerCase();
+			var context = cell.getAttribute( 'data-svopt-context' ) || 'settings';
+
+			if ( action === 'cancel-confirm' ) {
+				openConfirmState = null;
+				clearInlineConfirms( null );
+				return;
+			}
+
+			if ( action === 'optimize' ) {
+				if ( hasOptimizeAck() ) {
+					openConfirmState = null;
+					queueVideoRequest( cell, videoId, ext, context, false, onAfterQueue );
+				} else if ( cell.querySelector( '.svopt-inline-confirm' ) ) {
+					openConfirmState = null;
+					clearInlineConfirms( null );
+				} else {
+					renderInlineConfirm( cell, 'optimize' );
+				}
+				return;
+			}
+
+			if ( action === 'confirm-optimize' ) {
+				setOptimizeAck();
+				openConfirmState = null;
+				queueVideoRequest( cell, videoId, ext, context, false, onAfterQueue );
+				return;
+			}
+
+			if ( action === 'retry' ) {
+				openConfirmState = null;
+				queueVideoRequest( cell, videoId, ext, context, false, onAfterQueue );
+				return;
+			}
+
+			if ( action === 'prompt-recheck' ) {
+				if ( cell.querySelector( '.svopt-inline-confirm' ) ) {
+					openConfirmState = null;
+					clearInlineConfirms( null );
+				} else {
+					renderInlineConfirm( cell, 'recheck' );
+				}
+				return;
+			}
+
+			if ( action === 'confirm-recheck' ) {
+				openConfirmState = null;
+				queueVideoRequest( cell, videoId, ext, context, true, onAfterQueue );
+			}
+		} );
+	}
+
+	function queueVideoRequest( cell, videoId, ext, context, forceRecheck, onAfterQueue ) {
+		if ( ! videoId ) {
+			return;
+		}
+
+		var buttons = cell.querySelectorAll( 'button' );
+		Array.prototype.forEach.call( buttons, function ( b ) {
+			b.disabled = true;
+		} );
+
+		var prevErr = cell.querySelector( '.svopt-media-error' );
+		if ( prevErr ) {
+			prevErr.parentNode.removeChild( prevErr );
+		}
+
+		apiFetch( {
+			path: '/sidecar-video-optimizer/v1/optimize/' + encodeURIComponent( videoId ),
+			method: 'POST',
+			data: {
+				force_recheck: !! forceRecheck,
+			},
+		} )
+			.then( function ( resp ) {
+				populateStatusCell( cell, {
+					id: videoId,
+					status: 'pending',
+					ext: resp && resp.ext ? resp.ext : ext,
+					context: context,
+					offlineQueued: resp && resp.sidecar_online === false,
+				} );
+
+				if ( context === 'media' && cell.parentNode ) {
+					var metaNodes = cell.parentNode.querySelectorAll( '.svopt-media-meta' );
+					Array.prototype.forEach.call( metaNodes, function ( node ) {
+						node.style.display = 'none';
+					} );
+				}
+
+				if ( typeof onAfterQueue === 'function' ) {
+					onAfterQueue();
+				}
+			} )
+			.catch( function ( err ) {
+				Array.prototype.forEach.call( buttons, function ( b ) {
+					b.disabled = false;
+				} );
+				var errDiv = document.createElement( 'div' );
+				errDiv.className = 'svopt-media-error';
+				errDiv.textContent = err && err.message ? err.message : __( 'Could not queue video for optimization.', 'sidecar-video-optimizer' );
+				cell.appendChild( errDiv );
+			} );
 	}
 
 	function stateLabel( state ) {
@@ -318,17 +619,15 @@
 			tr.appendChild( titleTd );
 
 			var statusTd = document.createElement( 'td' );
-			var badge = document.createElement( 'span' );
-			var st = sanitizeClassToken( item.status || 'untracked', 'untracked' );
-			badge.className = 'svopt-badge svopt-badge-' + st;
-			badge.textContent = statusLabel( st );
-			statusTd.appendChild( badge );
-			if ( st === 'failed' && item.last_error ) {
-				var errDiv = document.createElement( 'div' );
-				errDiv.className = 'svopt-media-error';
-				errDiv.textContent = item.last_error;
-				statusTd.appendChild( errDiv );
-			}
+			var statusCell = document.createElement( 'div' );
+			populateStatusCell( statusCell, {
+				id: item.id,
+				status: item.status || 'untracked',
+				ext: item.ext || '',
+				lastError: item.last_error || '',
+				context: 'settings',
+			} );
+			statusTd.appendChild( statusCell );
 			tr.appendChild( statusTd );
 
 			var codecTd = document.createElement( 'td' );
@@ -509,9 +808,16 @@
 		} );
 	}
 
-	document.addEventListener( 'DOMContentLoaded', function () {
+	function bootDashboard() {
 		initBitrateControls();
 		initRemoteConnectionControls();
+
+		var onAfterQueueCallback = null;
+		initVideoActionControls( function () {
+			if ( typeof onAfterQueueCallback === 'function' ) {
+				onAfterQueueCallback();
+			}
+		} );
 
 		if ( ! byId( 'svopt-live-banner' ) ) {
 			return;
@@ -696,6 +1002,8 @@
 				} );
 		}
 
+		onAfterQueueCallback = refreshDashboard;
+
 		document.addEventListener( 'visibilitychange', function () {
 			if ( document.hidden ) {
 				clearTimer();
@@ -706,5 +1014,11 @@
 
 		updateActivityChrome();
 		schedule( config.pollActiveMs || 4000 );
-	} );
+	}
+
+	if ( document.readyState === 'loading' ) {
+		document.addEventListener( 'DOMContentLoaded', bootDashboard );
+	} else {
+		bootDashboard();
+	}
 } )( window.wp );

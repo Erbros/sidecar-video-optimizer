@@ -3,7 +3,7 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           2.1.1
+ * Version:           2.2.0
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '2.1.1' );
+define( 'SVOPT_VERSION', '2.2.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SVOPT_OPTION_KEY', 'svopt_settings' );
@@ -290,6 +290,7 @@ function svopt_get_default_settings() {
 		'poster_position_percent'       => 25,
 		'auto_featured_image'           => true,
 		'hide_posters_in_media_library' => false,
+		'show_media_library_info'       => true,
 		'optimize_video_preload'        => true,
 	);
 }
@@ -305,6 +306,18 @@ function svopt_get_settings() {
 		$saved = array();
 	}
 	return wp_parse_args( $saved, svopt_get_default_settings() );
+}
+
+/**
+ * Return a cache-busting asset version string combining SVOPT_VERSION and the local file modification time.
+ *
+ * @param string $relative_path Path relative to the plugin root directory.
+ * @return string
+ */
+function svopt_get_asset_version( $relative_path ) {
+	$asset_path = SVOPT_PLUGIN_DIR . ltrim( (string) $relative_path, '/' );
+	$mtime      = file_exists( $asset_path ) ? (int) filemtime( $asset_path ) : 0;
+	return $mtime > 0 ? SVOPT_VERSION . '-' . $mtime : SVOPT_VERSION;
 }
 
 /**

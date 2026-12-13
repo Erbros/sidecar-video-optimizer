@@ -102,6 +102,31 @@ class SVOPT_Editor_Sync {
 				),
 			)
 		);
+
+		register_rest_route(
+			self::REST_NAMESPACE,
+			'/optimize/(?P<id>\d+)',
+			array(
+				'methods'             => WP_REST_Server::CREATABLE,
+				'callback'            => array( $this, 'optimize_single_video' ),
+				'permission_callback' => function () {
+					return current_user_can( 'manage_options' );
+				},
+				'args'                => array(
+					'id'            => array(
+						'required'          => true,
+						'validate_callback' => function ( $param ) {
+							return is_numeric( $param ) && (int) $param > 0;
+						},
+						'sanitize_callback' => 'absint',
+					),
+					'force_recheck' => array(
+						'default'           => false,
+						'sanitize_callback' => 'rest_sanitize_boolean',
+					),
+				),
+			)
+		);
 	}
 
 	/**
@@ -194,6 +219,24 @@ class SVOPT_Editor_Sync {
 		$activity['items'] = $this->meta_sync->format_activity_items( $activity['items'] );
 
 		return rest_ensure_response( $activity );
+	}
+
+	/**
+	 * Queue a single video attachment for optimization or force re-check.
+	 *
+	 * @param WP_REST_Request $request REST request object.
+	 * @return WP_REST_Response|WP_Error
+	 */
+	public function optimize_single_video( WP_REST_Request $request ) {
+		$attachment_id = (int) $request['id'];
+		$force_recheck = (bool) $request->get_param( 'force_recheck' );
+
+		$result = $this->meta_sync->queue_single_attachment( $attachment_id, $force_recheck );
+		if ( is_wp_error( $result ) ) {
+			return $result;
+		}
+
+		return rest_ensure_response( $result );
 	}
 
 	/**
@@ -292,7 +335,7 @@ class SVOPT_Editor_Sync {
 				'wp-api-fetch',
 				'wp-i18n',
 			),
-			SVOPT_VERSION,
+			svopt_get_asset_version( 'assets/js/editor-video-sync.js' ),
 			true
 		);
 
@@ -324,7 +367,7 @@ class SVOPT_Editor_Sync {
 			'svopt-editor-video-sync',
 			plugins_url( 'assets/css/editor-video-sync.css', SVOPT_PLUGIN_FILE ),
 			array(),
-			SVOPT_VERSION
+			svopt_get_asset_version( 'assets/css/editor-video-sync.css' )
 		);
 	}
 }

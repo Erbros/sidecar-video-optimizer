@@ -364,14 +364,6 @@ class SVOPT_Upload_Handler {
 			);
 		}
 
-		if ( ! empty( $info['has_optimized_tag'] ) ) {
-			return array(
-				'skip'   => true,
-				'reason' => 'wp_optimized_tag',
-				'meta'   => $info,
-			);
-		}
-
 		if ( ! is_array( $settings ) ) {
 			$settings = svopt_get_settings();
 		}
@@ -384,6 +376,36 @@ class SVOPT_Upload_Handler {
 		$duration    = (float) ( $info['duration'] ?? 0.0 );
 		$bitrate_bps = (int) ( $info['bitrate_bps'] ?? 0 );
 
+		$cfg_max_w  = max( 16, (int) ( $settings['max_width'] ?? 1920 ) );
+		$cfg_max_h  = max( 16, (int) ( $settings['max_height'] ?? 1080 ) );
+		$long_edge  = max( $cfg_max_w, $cfg_max_h );
+		$short_edge = min( $cfg_max_w, $cfg_max_h );
+		$max_w      = ( $height > $width ) ? $short_edge : $long_edge;
+		$max_h      = ( $height > $width ) ? $long_edge : $short_edge;
+
+		$max_bitrate   = max( 500000, (int) ( $settings['max_bitrate'] ?? 6000000 ) );
+		$transcode_cap = max( 500000, (int) ( $settings['transcode_max_bitrate'] ?? $max_bitrate ) );
+		$effective_cap = min( $max_bitrate, $transcode_cap );
+		$tag_cap_bps   = (int) round( $effective_cap * 1.08 ) + 256000;
+
+		if ( ! empty( $info['has_optimized_tag'] ) ) {
+			$dims_fit  = ( $width > 0 && $height > 0 && $width <= $max_w && $height <= $max_h );
+			$rate_fits = ( $bitrate_bps <= 0 || $bitrate_bps <= $tag_cap_bps );
+			if ( $dims_fit && $rate_fits ) {
+				return array(
+					'skip'   => true,
+					'reason' => 'wp_optimized_tag',
+					'meta'   => $info,
+				);
+			}
+
+			return array(
+				'skip'   => false,
+				'reason' => '',
+				'meta'   => $info,
+			);
+		}
+
 		$compatible = (
 			'qt' !== $major_brand &&
 			in_array( $video_codec, array( 'avc1', 'avc3' ), true ) &&
@@ -391,20 +413,9 @@ class SVOPT_Upload_Handler {
 			empty( $info['rotated'] ) &&
 			empty( $info['full_range_color'] ) &&
 			$width > 0 && $height > 0 &&
-			0 === ( $width % 2 ) && 0 === ( $height % 2 )
+			0 === ( $width % 2 ) && 0 === ( $height % 2 ) &&
+			$width <= $max_w && $height <= $max_h
 		);
-
-		if ( $compatible ) {
-			$cfg_max_w  = max( 16, (int) ( $settings['max_width'] ?? 1920 ) );
-			$cfg_max_h  = max( 16, (int) ( $settings['max_height'] ?? 1080 ) );
-			$long_edge  = max( $cfg_max_w, $cfg_max_h );
-			$short_edge = min( $cfg_max_w, $cfg_max_h );
-			$max_w      = ( $height > $width ) ? $short_edge : $long_edge;
-			$max_h      = ( $height > $width ) ? $long_edge : $short_edge;
-			if ( $width > $max_w || $height > $max_h ) {
-				$compatible = false;
-			}
-		}
 
 		if ( $compatible && ! empty( $info['has_audio'] ) ) {
 			$audio_ok = (
@@ -417,8 +428,7 @@ class SVOPT_Upload_Handler {
 			}
 		}
 
-		$max_bitrate = max( 500000, (int) ( $settings['max_bitrate'] ?? 6000000 ) );
-		$cutoff_bps  = (int) floor( $max_bitrate * self::REMOTE_FAST_PATH_BITRATE_RATIO );
+		$cutoff_bps = (int) floor( $max_bitrate * self::REMOTE_FAST_PATH_BITRATE_RATIO );
 
 		if ( $compatible && $duration > 0 && $bitrate_bps > 0 && $bitrate_bps <= $cutoff_bps ) {
 			return array(

@@ -625,4 +625,35 @@ class SVOPT_Job_Queue {
 			array( '%d' )
 		);
 	}
+
+	/**
+	 * Clear remote job history rows while preserving actively leased in-flight jobs.
+	 *
+	 * @return int Number of deleted job rows.
+	 */
+	public function clear_history_jobs() {
+		global $wpdb;
+
+		$this->maybe_install_table();
+		$table     = $this->get_table_name();
+		$now_mysql = gmdate( 'Y-m-d H:i:s' );
+
+		// Clear pending, completed, failed, and expired remote job rows during history reset.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM %i
+				 WHERE status <> 'claimed'
+				    OR lease_expires_at IS NULL
+				    OR lease_expires_at < %s",
+				$table,
+				$now_mysql
+			)
+		);
+
+		wp_cache_delete( 'summary', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
+		wp_cache_delete( 'unprocessed_paths', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
+
+		return false !== $deleted ? (int) $deleted : 0;
+	}
 }

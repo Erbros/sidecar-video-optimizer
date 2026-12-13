@@ -658,23 +658,40 @@ class SVOPT_Meta_Sync {
 		wp_update_attachment_metadata( $attachment_id, $fresh_meta );
 
 		// Compute and store cache-busting version and storage savings metrics.
-		$ver         = $filesize . '-' . $mtime;
-		$orig_size   = isset( $job['original_size'] ) ? (int) $job['original_size'] : 0;
+		$ver           = $filesize . '-' . $mtime;
+		$existing_orig = (int) get_post_meta( $attachment_id, '_svopt_orig_size', true );
+		$orig_size     = isset( $job['original_size'] ) ? (int) $job['original_size'] : 0;
 		if ( $orig_size <= 0 && is_array( $prev_meta ) && ! empty( $prev_meta['filesize'] ) ) {
 			$orig_size = (int) $prev_meta['filesize'];
+		}
+		if ( $existing_orig > $orig_size ) {
+			$orig_size = $existing_orig;
 		}
 		if ( $orig_size <= 0 ) {
 			$orig_size = $filesize;
 		}
 		$saved_bytes = $orig_size > $filesize ? ( $orig_size - $filesize ) : 0;
 
+		$job_status      = isset( $job['status'] ) ? sanitize_text_field( (string) $job['status'] ) : 'transcoded';
+		$prev_status     = (string) get_post_meta( $attachment_id, '_svopt_prev_status', true );
+		$prev_opt_codec  = (string) get_post_meta( $attachment_id, '_svopt_opt_codec', true );
+		$prev_src_codec  = (string) get_post_meta( $attachment_id, '_svopt_source_codec', true );
+		$noop_recheck    = ( 'fast_path' === $job_status && 'transcoded' === $prev_status );
+		$final_status    = $noop_recheck ? 'transcoded' : $job_status;
+		$final_opt_codec = ( $noop_recheck && '' !== $prev_opt_codec )
+			? $prev_opt_codec
+			: ( isset( $job['codec'] ) ? sanitize_text_field( (string) $job['codec'] ) : 'h264' );
+
 		update_post_meta( $attachment_id, '_svopt_opt_ver', $ver );
 		delete_post_meta( $attachment_id, '_svopt_requeue_attempts' );
 		delete_post_meta( $attachment_id, '_svopt_last_requeue_at' );
 		delete_post_meta( $attachment_id, '_svopt_last_error' );
-		update_post_meta( $attachment_id, '_svopt_opt_status', isset( $job['status'] ) ? sanitize_text_field( (string) $job['status'] ) : 'transcoded' );
-		update_post_meta( $attachment_id, '_svopt_opt_codec', isset( $job['codec'] ) ? sanitize_text_field( (string) $job['codec'] ) : 'h264' );
-		if ( ! empty( $job['source_codec'] ) ) {
+		delete_post_meta( $attachment_id, '_svopt_prev_status' );
+		update_post_meta( $attachment_id, '_svopt_opt_status', $final_status );
+		update_post_meta( $attachment_id, '_svopt_opt_codec', $final_opt_codec );
+		if ( '' === $prev_src_codec && ! empty( $job['source_codec'] ) ) {
+			update_post_meta( $attachment_id, '_svopt_source_codec', sanitize_text_field( (string) $job['source_codec'] ) );
+		} elseif ( ! $noop_recheck && '' === $prev_status && ! empty( $job['source_codec'] ) ) {
 			update_post_meta( $attachment_id, '_svopt_source_codec', sanitize_text_field( (string) $job['source_codec'] ) );
 		}
 		update_post_meta( $attachment_id, '_svopt_opt_synced_at', current_time( 'mysql', true ) );
@@ -1248,6 +1265,7 @@ class SVOPT_Meta_Sync {
 					p.ID,
 					p.post_title,
 					p.post_date_gmt,
+					pm_file.meta_value AS rel_path,
 					pm_ver.meta_value AS opt_ver,
 					pm_status.meta_value AS opt_status,
 					pm_codec.meta_value AS opt_codec,
@@ -1258,6 +1276,7 @@ class SVOPT_Meta_Sync {
 					pm_synced.meta_value AS synced_at,
 					pm_err.meta_value AS last_error
 				 FROM {$wpdb->posts} p
+				 LEFT JOIN {$wpdb->postmeta} pm_file ON (p.ID = pm_file.post_id AND pm_file.meta_key = '_wp_attached_file')
 				 LEFT JOIN {$wpdb->postmeta} pm_ver ON (p.ID = pm_ver.post_id AND pm_ver.meta_key = '_svopt_opt_ver')
 				 LEFT JOIN {$wpdb->postmeta} pm_status ON (p.ID = pm_status.post_id AND pm_status.meta_key = '_svopt_opt_status')
 				 LEFT JOIN {$wpdb->postmeta} pm_codec ON (p.ID = pm_codec.post_id AND pm_codec.meta_key = '_svopt_opt_codec')
@@ -1298,10 +1317,11 @@ class SVOPT_Meta_Sync {
 					$status = 'untracked';
 				}
 
-				$title = isset( $row['post_title'] ) ? trim( (string) $row['post_title'] ) : '';
+				$rel_path = isset( $row['rel_path'] ) ? ltrim( str_replace( '\\', '/', (string) $row['rel_path'] ), '/' ) : '';
+				$ext      = '' !== $rel_path ? strtolower( (string) pathinfo( $rel_path, PATHINFO_EXTENSION ) ) : '';
+				$title    = isset( $row['post_title'] ) ? trim( (string) $row['post_title'] ) : '';
 				if ( '' === $title ) {
-					$attached = (string) get_post_meta( $vid, '_wp_attached_file', true );
-					$title    = '' !== $attached ? basename( $attached ) : ( '#' . $vid );
+					$title = '' !== $rel_path ? basename( $rel_path ) : ( '#' . $vid );
 				}
 
 				$orig_bytes  = isset( $row['orig_size'] ) ? (int) $row['orig_size'] : 0;
@@ -1313,6 +1333,7 @@ class SVOPT_Meta_Sync {
 					'title'        => $title,
 					'edit_url'     => admin_url( 'post.php?post=' . $vid . '&action=edit' ),
 					'status'       => $status,
+					'ext'          => $ext,
 					'last_error'   => $last_err,
 					'source_codec' => isset( $row['source_codec'] ) ? (string) $row['source_codec'] : '',
 					'codec'        => isset( $row['opt_codec'] ) ? (string) $row['opt_codec'] : '',
@@ -1658,5 +1679,307 @@ class SVOPT_Meta_Sync {
 		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
 
 		return $count;
+	}
+
+	/**
+	 * Queue a single video attachment for optimization or force re-check against current settings.
+	 *
+	 * @param int  $attachment_id Video attachment ID.
+	 * @param bool $force_recheck When true, resets tracked optimization version so it is re-evaluated.
+	 * @return array<string, mixed>|WP_Error
+	 */
+	public function queue_single_attachment( $attachment_id, $force_recheck = false ) {
+		$attachment_id = (int) $attachment_id;
+		$post          = get_post( $attachment_id );
+
+		if (
+			! $post ||
+			'attachment' !== $post->post_type ||
+			'trash' === $post->post_status ||
+			0 !== strpos( (string) $post->post_mime_type, 'video/' )
+		) {
+			return new WP_Error(
+				'svopt_invalid_attachment',
+				__( 'Video attachment not found.', 'sidecar-video-optimizer' ),
+				array( 'status' => 404 )
+			);
+		}
+
+		$rel_path = ltrim( str_replace( '\\', '/', (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) ), '/' );
+		$abs_path = svopt_resolve_upload_path( $rel_path, true );
+		if ( '' === $rel_path || '' === $abs_path || ! file_exists( $abs_path ) ) {
+			return new WP_Error(
+				'svopt_missing_file',
+				__( 'Video file could not be located in the uploads directory.', 'sidecar-video-optimizer' ),
+				array( 'status' => 404 )
+			);
+		}
+
+		$settings = svopt_get_settings();
+		$ext      = strtolower( (string) pathinfo( $rel_path, PATHINFO_EXTENSION ) );
+		$enabled  = svopt_get_enabled_video_extensions( $settings );
+		if ( ! in_array( $ext, $enabled, true ) ) {
+			return new WP_Error(
+				'svopt_unsupported_format',
+				sprintf(
+					/* translators: %s: file extension */
+					__( 'The .%s format is currently disabled in Sidecar Video Optimizer settings.', 'sidecar-video-optimizer' ),
+					$ext
+				),
+				array( 'status' => 400 )
+			);
+		}
+
+		if ( $force_recheck ) {
+			$existing_ver    = (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true );
+			$existing_status = (string) get_post_meta( $attachment_id, '_svopt_opt_status', true );
+			if ( '' !== $existing_ver ) {
+				update_post_meta( $attachment_id, '_svopt_prev_status', 'fast_path' === $existing_status ? 'fast_path' : 'transcoded' );
+			}
+			delete_post_meta( $attachment_id, '_svopt_opt_ver' );
+			$this->remove_processed_log_entry( $rel_path );
+		} elseif ( '' !== (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true ) ) {
+			return new WP_Error(
+				'svopt_already_optimized',
+				__( 'This video is already optimized. Use Force Re-check to evaluate it against current settings.', 'sidecar-video-optimizer' ),
+				array( 'status' => 409 )
+			);
+		}
+
+		delete_post_meta( $attachment_id, '_svopt_requeue_attempts' );
+		delete_post_meta( $attachment_id, '_svopt_last_requeue_at' );
+		delete_post_meta( $attachment_id, '_svopt_last_error' );
+		update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
+		update_post_meta( $attachment_id, '_svopt_opt_queued_at', (string) time() );
+
+		$mode = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		if ( 'remote' === $mode ) {
+			$job_id = $this->job_queue ? $this->job_queue->enqueue_attachment( $attachment_id, $rel_path, true ) : 0;
+			if ( $job_id <= 0 ) {
+				return new WP_Error(
+					'svopt_queue_failed',
+					__( 'Could not enqueue video into the remote worker queue.', 'sidecar-video-optimizer' ),
+					array( 'status' => 500 )
+				);
+			}
+		} else {
+			if ( ! $this->append_targeted_local_scan_path( $rel_path ) ) {
+				return new WP_Error(
+					'svopt_scan_write_failed',
+					__( 'Could not write the scan request to /uploads/.svopt/scan. Check uploads permissions.', 'sidecar-video-optimizer' ),
+					array( 'status' => 500 )
+				);
+			}
+		}
+
+		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
+		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
+
+		$sidecar = $this->get_sidecar_status();
+
+		return array(
+			'ok'             => true,
+			'id'             => $attachment_id,
+			'status'         => 'pending',
+			'mode'           => $mode,
+			'sidecar_online' => ! empty( $sidecar['online'] ),
+			'ext'            => $ext,
+		);
+	}
+
+	/**
+	 * Merge a single relative path into .svopt/scan without clobbering queued clicks or an active full scan.
+	 *
+	 * @param string $rel_path Relative upload path.
+	 * @return bool
+	 */
+	private function append_targeted_local_scan_path( $rel_path ) {
+		$clean = ltrim( str_replace( array( '\\', "\r", "\n" ), array( '/', '', '' ), (string) $rel_path ), '/' );
+		if ( '' === $clean || false !== strpos( $clean, '..' ) ) {
+			return false;
+		}
+
+		if ( ! svopt_ensure_state_dir() ) {
+			return false;
+		}
+
+		$paths        = svopt_get_upload_paths();
+		$trigger_file = $paths['scan_trigger_file'];
+		$tmp_file     = $trigger_file . '.tmp';
+		$fs           = svopt_get_filesystem();
+
+		if ( ! $fs || ! wp_is_writable( $paths['state_dir'] ) ) {
+			return false;
+		}
+
+		$is_targeted   = true;
+		$existing_list = array();
+
+		if ( file_exists( $trigger_file ) ) {
+			$raw = $fs->get_contents( $trigger_file );
+			if ( is_string( $raw ) ) {
+				$raw_lines     = preg_split( '/\r\n|\r|\n/', $raw );
+				$saw_targeted  = false;
+				$saw_any_line  = false;
+				if ( is_array( $raw_lines ) ) {
+					foreach ( $raw_lines as $raw_line ) {
+						$trimmed = trim( $raw_line );
+						if ( '' === $trimmed ) {
+							continue;
+						}
+						$saw_any_line = true;
+						if ( '# svopt-mode: targeted' === $trimmed ) {
+							$saw_targeted = true;
+							continue;
+						}
+						if ( 0 === strpos( $trimmed, '#' ) || false !== strpos( $trimmed, '..' ) ) {
+							continue;
+						}
+						$existing_list[] = ltrim( $trimmed, '/' );
+					}
+				}
+				if ( $saw_any_line && ! $saw_targeted ) {
+					$is_targeted = false;
+				}
+			}
+		}
+
+		$existing_list[] = $clean;
+		$existing_list   = array_values( array_unique( array_filter( $existing_list ) ) );
+
+		$lines = array();
+		if ( $is_targeted ) {
+			$lines[] = '# svopt-mode: targeted';
+		}
+		$lines[] = '# single-video-queue ' . gmdate( 'c' );
+		$lines   = array_merge( $lines, $existing_list );
+		$payload = implode( "\n", $lines ) . "\n";
+
+		if ( ! $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
+			return false;
+		}
+
+		if ( ! $fs->move( $tmp_file, $trigger_file, true ) ) {
+			wp_delete_file( $tmp_file );
+			return false;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Remove any cached processed.log entry matching a relative upload path before force re-checking.
+	 *
+	 * @param string $rel_path Relative upload path.
+	 */
+	private function remove_processed_log_entry( $rel_path ) {
+		$clean = ltrim( str_replace( '\\', '/', (string) $rel_path ), '/' );
+		if ( '' === $clean ) {
+			return;
+		}
+
+		$paths         = svopt_get_upload_paths();
+		$processed_log = $paths['processed_log'];
+		if ( ! file_exists( $processed_log ) ) {
+			return;
+		}
+
+		$fs = svopt_get_filesystem();
+		if ( ! $fs || ! wp_is_writable( $paths['state_dir'] ) ) {
+			return;
+		}
+
+		$raw = $fs->get_contents( $processed_log );
+		if ( ! is_string( $raw ) || '' === $raw ) {
+			return;
+		}
+
+		$prefix = $clean . '|';
+		$kept   = array();
+		$lines  = preg_split( '/\r\n|\r|\n/', $raw );
+		if ( is_array( $lines ) ) {
+			foreach ( $lines as $line ) {
+				if ( '' === trim( $line ) ) {
+					continue;
+				}
+				if ( 0 === strpos( $line, $prefix ) ) {
+					continue;
+				}
+				$kept[] = $line;
+			}
+		}
+
+		$tmp_file = $processed_log . '.tmp';
+		$payload  = empty( $kept ) ? '' : ( implode( "\n", $kept ) . "\n" );
+		if ( $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
+			if ( ! $fs->move( $tmp_file, $processed_log, true ) ) {
+				wp_delete_file( $tmp_file );
+			}
+		}
+	}
+
+	/**
+	 * Clear all optimization status/history tracking without touching video files, poster images, or posts.
+	 *
+	 * @return int Number of video attachments in the Media Library reset to untracked.
+	 */
+	public function clear_optimization_history() {
+		global $wpdb;
+
+		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
+
+		// Fetch video attachment IDs so postmeta object cache entries can be invalidated after resetting tracking meta.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$video_ids = $wpdb->get_col(
+			$wpdb->prepare(
+				"SELECT ID
+				 FROM {$wpdb->posts}
+				 WHERE post_type = 'attachment'
+				   AND post_mime_type LIKE %s
+				   AND post_status <> 'trash'",
+				$video_mime_like
+			)
+		);
+
+		// Reset only optimization tracking postmeta; never touch _wp_attached_file, _thumbnail_id, or poster links.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->postmeta}
+				 WHERE meta_key IN ('_svopt_opt_ver', '_svopt_opt_status', '_svopt_prev_status', '_svopt_opt_codec', '_svopt_source_codec', '_svopt_opt_synced_at', '_svopt_orig_size', '_svopt_opt_size', '_svopt_saved_bytes', '_svopt_opt_queued_at', '_svopt_requeue_attempts', '_svopt_last_requeue_at', '_svopt_last_error')
+				   AND post_id IN (
+				       SELECT ID FROM {$wpdb->posts}
+				       WHERE post_type = 'attachment'
+				         AND post_mime_type LIKE %s
+				   )",
+				$video_mime_like
+			)
+		);
+
+		if ( is_array( $video_ids ) ) {
+			foreach ( $video_ids as $vid ) {
+				$vid = (int) $vid;
+				if ( $vid > 0 ) {
+					wp_cache_delete( $vid, 'post_meta' );
+				}
+			}
+		}
+
+		if ( $this->job_queue ) {
+			$this->job_queue->clear_history_jobs();
+		}
+
+		$paths = svopt_get_upload_paths();
+		foreach ( array( 'processed_log', 'queue_file', 'processing_file', 'scan_trigger_file' ) as $path_key ) {
+			if ( ! empty( $paths[ $path_key ] ) && file_exists( $paths[ $path_key ] ) ) {
+				wp_delete_file( $paths[ $path_key ] );
+			}
+		}
+
+		delete_option( self::LAST_SYNC_OPTION );
+		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
+		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
+
+		return is_array( $video_ids ) ? count( $video_ids ) : 0;
 	}
 }

@@ -535,4 +535,30 @@ test ! -e "$CASE_N_DIR/.sidecar-video-optimizer-status.json"
 test "$(wc -l < "$CASE_N_DIR/.svopt/queue" | tr -d ' ')" -eq 1
 rm -rf "$CASE_N_DIR"
 
+echo "Case O: Re-checking wp-optimized MP4 honors current resolution and bitrate limits..."
+CASE_O="$TEST_DIR/2026/12/recheck_720p.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=2" \
+  -c:v libx264 -pix_fmt yuvj420p -color_range pc -b:v 1500k \
+  -an -f mp4 "$CASE_O"
+
+jq '. + {"max_width": 1920, "max_height": 1080, "max_bitrate": 6000000, "transcode_max_bitrate": 6000000, "prefer_vaapi": false, "crf": 23}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+"$WATCH_SCRIPT" --process-once "$CASE_O"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+
+SIZE_O_720="$(file_size_bytes "$CASE_O")"
+"$WATCH_SCRIPT" --process-once --force-sync "$CASE_O"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
+test "$(file_size_bytes "$CASE_O")" = "$SIZE_O_720"
+
+# Lower max_width/max_height to 640x360 and force re-check: must re-transcode instead of blindly fast-pathing
+jq '. + {"max_width": 640, "max_height": 360}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+"$WATCH_SCRIPT" --process-once --force-sync "$CASE_O"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+PROBE_O="$(ffprobe -v quiet -print_format json -show_streams "$CASE_O")"
+test "$(printf '%s' "$PROBE_O" | jq -r '[.streams[] | select(.codec_type=="video")][0].width')" = "640"
+test "$(printf '%s' "$PROBE_O" | jq -r '[.streams[] | select(.codec_type=="video")][0].height')" = "360"
+
 echo "CI_SMOKE_TEST_PASSED"

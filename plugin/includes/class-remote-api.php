@@ -496,19 +496,20 @@ class SVOPT_Remote_API {
 			}
 
 			$job = array(
-				'id'                => (int) $candidate['id'],
-				'attachment_id'     => $cand_att_id,
-				'rel_path'          => $rel_path,
-				'filename'          => basename( $rel_path ),
-				'filesize'          => $filesize,
-				'already_optimized' => $already_optimized,
-				'skip_reason'       => $skip_reason,
-				'width'             => $width,
-				'height'            => $height,
-				'duration'          => $duration,
-				'download_route'    => '/' . self::REST_NAMESPACE . '/worker/jobs/' . (int) $candidate['id'] . '/download',
-				'max_chunk_bytes'   => $chunk_cap,
-				'settings'          => $job_cfg,
+				'id'                  => (int) $candidate['id'],
+				'attachment_id'       => $cand_att_id,
+				'rel_path'            => $rel_path,
+				'filename'            => basename( $rel_path ),
+				'filesize'            => $filesize,
+				'already_optimized'   => $already_optimized,
+				'skip_reason'         => $skip_reason,
+				'has_existing_poster' => $has_existing_poster,
+				'width'               => $width,
+				'height'              => $height,
+				'duration'            => $duration,
+				'download_route'      => '/' . self::REST_NAMESPACE . '/worker/jobs/' . (int) $candidate['id'] . '/download',
+				'max_chunk_bytes'     => $chunk_cap,
+				'settings'            => $job_cfg,
 			);
 			break;
 		}

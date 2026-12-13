@@ -368,7 +368,111 @@
 }
 
 .column-svopt_optimization {
-	width: 155px;
+	width: 195px;
+}
+
+.svopt-status-cell {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 4px;
+}
+
+.svopt-status-line {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 6px;
+}
+
+.svopt-badge-clickable {
+	appearance: none;
+	-webkit-appearance: none;
+	cursor: pointer;
+	font-family: inherit;
+	line-height: 1.4;
+	transition: border-color 0.12s ease, filter 0.12s ease, box-shadow 0.12s ease;
+}
+
+.svopt-badge-clickable:hover,
+.svopt-badge-clickable:focus-visible {
+	border-color: currentColor;
+	filter: brightness(0.96);
+}
+
+.svopt-badge-clickable:focus-visible {
+	outline: 2px solid #2271b1;
+	outline-offset: 1px;
+}
+
+.svopt-inline-action-btn.button.button-small {
+	min-height: 22px;
+	line-height: 20px;
+	padding: 0 8px;
+	font-size: 11px;
+}
+
+.svopt-inline-confirm {
+	margin-top: 2px;
+	padding: 8px 10px;
+	background: #f6f7f7;
+	border: 1px solid #c3c4c7;
+	border-left: 3px solid #2271b1;
+	border-radius: 4px;
+	font-size: 12px;
+	color: #1d2327;
+	line-height: 1.35;
+	max-width: 290px;
+}
+
+.svopt-inline-confirm-actions {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin-top: 6px;
+}
+
+.svopt-inline-cancel {
+	font-size: 12px;
+	color: #50575e;
+	text-decoration: none;
+}
+
+.svopt-offline-note {
+	font-size: 11px;
+	color: #996800;
+	line-height: 1.35;
+}
+
+.svopt-maintenance-row {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 12px;
+	margin-top: 14px;
+	padding-top: 12px;
+	border-top: 1px solid #f0f0f1;
+}
+
+.svopt-maintenance-copy {
+	margin: 0;
+	font-size: 12.5px;
+	color: #50575e;
+	max-width: 680px;
+	line-height: 1.45;
+}
+
+.svopt-clear-history-btn.button {
+	color: #b32d2e;
+	border-color: #d63638;
+}
+
+.svopt-clear-history-btn.button:hover,
+.svopt-clear-history-btn.button:focus {
+	background: #fcf0f1;
+	border-color: #b32d2e;
+	color: #8a2424;
 }
 
 .svopt-media-meta {

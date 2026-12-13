@@ -666,6 +666,54 @@ has_wp_optimized_tag() {
     esac
 }
 
+wp_optimized_within_limits() {
+    local w="$1"
+    local h="$2"
+    local v_br="$3"
+    local fmt_br="$4"
+
+    if [ "${w:-0}" -le 0 ] 2>/dev/null || [ "${h:-0}" -le 0 ] 2>/dev/null; then
+        return 1
+    fi
+
+    local long_edge short_edge max_w max_h
+    if [ "$CFG_MAX_WIDTH" -ge "$CFG_MAX_HEIGHT" ] 2>/dev/null; then
+        long_edge="$CFG_MAX_WIDTH"
+        short_edge="$CFG_MAX_HEIGHT"
+    else
+        long_edge="$CFG_MAX_HEIGHT"
+        short_edge="$CFG_MAX_WIDTH"
+    fi
+
+    if [ "$h" -gt "$w" ] 2>/dev/null; then
+        max_w="$short_edge"
+        max_h="$long_edge"
+    else
+        max_w="$long_edge"
+        max_h="$short_edge"
+    fi
+
+    if [ "$w" -gt "$max_w" ] 2>/dev/null || [ "$h" -gt "$max_h" ] 2>/dev/null; then
+        return 1
+    fi
+
+    local effective_cap="$CFG_MAX_BITRATE"
+    if [ "${CFG_TRANSCODE_MAX_BITRATE:-0}" -gt 0 ] 2>/dev/null && [ "$CFG_TRANSCODE_MAX_BITRATE" -lt "$effective_cap" ] 2>/dev/null; then
+        effective_cap="$CFG_TRANSCODE_MAX_BITRATE"
+    fi
+
+    local wp_opt_video_limit=$(( effective_cap * 108 / 100 ))
+    local wp_opt_fmt_limit=$(( wp_opt_video_limit + 256000 ))
+
+    if [ "${v_br:-0}" -gt 0 ] 2>/dev/null; then
+        [ "$v_br" -le "$wp_opt_video_limit" ] 2>/dev/null || return 1
+    elif [ "${fmt_br:-0}" -gt 0 ] 2>/dev/null; then
+        [ "$fmt_br" -le "$wp_opt_fmt_limit" ] 2>/dev/null || return 1
+    fi
+
+    return 0
+}
+
 normalize_rotation() {
     local raw
     raw="$(sanitize_number "$1")"
@@ -859,42 +907,6 @@ process_video() {
         return 1
     fi
 
-    if has_wp_optimized_tag "$probe_json"; then
-        log_msg "INFO" "Already tagged wp-optimized, recording signature and syncing metadata: $rel_path"
-        record_processed_sig "$rel_path" "$current_size" "$current_mtime"
-
-        local opt_v opt_w opt_h opt_dur opt_dir opt_base opt_no_ext opt_poster opt_poster_rel="" opt_mtime
-        opt_v="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
-        opt_w="$(printf '%s' "$opt_v" | jq -r '.width // 0' 2>/dev/null || echo 0)"
-        opt_h="$(printf '%s' "$opt_v" | jq -r '.height // 0' 2>/dev/null || echo 0)"
-        opt_dur="$(printf '%s' "$probe_json" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
-        opt_dir="$(dirname -- "$filepath")"
-        opt_base="$(basename -- "$filepath")"
-        opt_no_ext="${opt_base%.*}"
-        opt_poster="${opt_dir}/${opt_no_ext}-poster.jpg"
-
-        if [ "$CFG_GENERATE_POSTER" = "true" ]; then
-            if [ -f "$opt_poster" ] && [ -s "$opt_poster" ]; then
-                opt_poster_rel="$(get_rel_path "$opt_poster")"
-            elif extract_poster "$filepath" "$opt_dur" "$opt_poster"; then
-                opt_poster_rel="$(get_rel_path "$opt_poster")"
-            fi
-        fi
-
-        opt_mtime="$(get_file_mtime "$filepath")"
-        enqueue_job "$rel_path" "$opt_poster_rel" "fast_path" "h264" "$current_size" "$opt_mtime" "$opt_w" "$opt_h" "$opt_dur" "$current_size" "$rel_path" "h264"
-        LAST_COMPLETED_FILE="$rel_path"
-        LAST_COMPLETED_STATUS="fast_path"
-        LAST_COMPLETED_AT="$(date +%s)"
-        LAST_ERROR=""
-        if [ "$IS_SCANNING" = "true" ]; then
-            write_status "scanning" "" ""
-        else
-            write_status "idle" "" ""
-        fi
-        return 0
-    fi
-
     # Extract first non-attached-pic video stream
     local v_stream
     v_stream="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
@@ -983,6 +995,37 @@ process_video() {
         target_max_h="$short_edge"
     fi
 
+    if [ "$ext" = "mp4" ] && has_wp_optimized_tag "$probe_json"; then
+        if wp_optimized_within_limits "$v_width" "$v_height" "$v_bit_rate" "$fmt_bit_rate"; then
+            log_msg "INFO" "Already tagged wp-optimized and within current limits, recording signature and syncing metadata: $rel_path"
+            record_processed_sig "$rel_path" "$current_size" "$current_mtime"
+
+            local opt_poster opt_poster_rel="" opt_mtime
+            opt_poster="${dir}/${base_no_ext}-poster.jpg"
+            if [ "$CFG_GENERATE_POSTER" = "true" ]; then
+                if [ -f "$opt_poster" ] && [ -s "$opt_poster" ]; then
+                    opt_poster_rel="$(get_rel_path "$opt_poster")"
+                elif extract_poster "$filepath" "$duration" "$opt_poster"; then
+                    opt_poster_rel="$(get_rel_path "$opt_poster")"
+                fi
+            fi
+
+            opt_mtime="$(get_file_mtime "$filepath")"
+            enqueue_job "$rel_path" "$opt_poster_rel" "fast_path" "h264" "$current_size" "$opt_mtime" "$v_width" "$v_height" "$duration" "$current_size" "$rel_path" "h264"
+            LAST_COMPLETED_FILE="$rel_path"
+            LAST_COMPLETED_STATUS="fast_path"
+            LAST_COMPLETED_AT="$(date +%s)"
+            LAST_ERROR=""
+            if [ "$IS_SCANNING" = "true" ]; then
+                write_status "scanning" "" ""
+            else
+                write_status "idle" "" ""
+            fi
+            return 0
+        fi
+        log_msg "INFO" "Previously wp-optimized file exceeds current limits (${v_width}x${v_height} vs ${target_max_w}x${target_max_h}, bitrate=${bit_rate} vs max=${CFG_MAX_BITRATE}/${CFG_TRANSCODE_MAX_BITRATE}); re-optimizing: $rel_path"
+    fi
+
     local out_w out_h
     read -r out_w out_h < <(compute_target_dims "$eff_w" "$eff_h" "$target_max_w" "$target_max_h")
 
@@ -1003,36 +1046,40 @@ process_video() {
             local target_probe
             target_probe="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_format -show_streams -- "$target_file" 2>/dev/null || true)"
             if [ -n "$target_probe" ] && has_wp_optimized_tag "$target_probe"; then
-                log_msg "INFO" "Target MP4 already exists and is optimized, syncing source $rel_path -> $target_rel_path"
-                local tgt_v tgt_w tgt_h tgt_dur tgt_size tgt_mtime
+                local tgt_v tgt_w tgt_h tgt_v_br tgt_fmt_br tgt_dur tgt_size tgt_mtime
                 tgt_v="$(printf '%s' "$target_probe" | jq -c '[.streams[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
                 tgt_w="$(printf '%s' "$tgt_v" | jq -r '.width // 0' 2>/dev/null || echo 0)"
                 tgt_h="$(printf '%s' "$tgt_v" | jq -r '.height // 0' 2>/dev/null || echo 0)"
-                tgt_dur="$(printf '%s' "$target_probe" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
-                tgt_size="$(get_file_size "$target_file")"
-                tgt_mtime="$(get_file_mtime "$target_file")"
+                tgt_v_br="$(printf '%s' "$tgt_v" | jq -r '(.bit_rate // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
+                tgt_fmt_br="$(printf '%s' "$target_probe" | jq -r '(.format.bit_rate // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
+                if wp_optimized_within_limits "$tgt_w" "$tgt_h" "$tgt_v_br" "$tgt_fmt_br"; then
+                    log_msg "INFO" "Target MP4 already exists and is optimized within current limits, syncing source $rel_path -> $target_rel_path"
+                    tgt_dur="$(printf '%s' "$target_probe" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
+                    tgt_size="$(get_file_size "$target_file")"
+                    tgt_mtime="$(get_file_mtime "$target_file")"
 
-                if [ "$CFG_GENERATE_POSTER" = "true" ]; then
-                    if [ -f "$poster_path" ] && [ -s "$poster_path" ]; then
-                        poster_rel_path="$(get_rel_path "$poster_path")"
-                    elif extract_poster "$target_file" "$tgt_dur" "$poster_path"; then
-                        poster_rel_path="$(get_rel_path "$poster_path")"
+                    if [ "$CFG_GENERATE_POSTER" = "true" ]; then
+                        if [ -f "$poster_path" ] && [ -s "$poster_path" ]; then
+                            poster_rel_path="$(get_rel_path "$poster_path")"
+                        elif extract_poster "$target_file" "$tgt_dur" "$poster_path"; then
+                            poster_rel_path="$(get_rel_path "$poster_path")"
+                        fi
                     fi
-                fi
 
-                record_processed_sig "$target_rel_path" "$tgt_size" "$tgt_mtime"
-                record_processed_sig "$rel_path" "$current_size" "$current_mtime"
-                enqueue_job "$target_rel_path" "$poster_rel_path" "transcoded" "h264" "$tgt_size" "$tgt_mtime" "$tgt_w" "$tgt_h" "$tgt_dur" "$current_size" "$rel_path" "$v_codec"
-                LAST_COMPLETED_FILE="$target_rel_path"
-                LAST_COMPLETED_STATUS="transcoded"
-                LAST_COMPLETED_AT="$(date +%s)"
-                LAST_ERROR=""
-                if [ "$IS_SCANNING" = "true" ]; then
-                    write_status "scanning" "" ""
-                else
-                    write_status "idle" "" ""
+                    record_processed_sig "$target_rel_path" "$tgt_size" "$tgt_mtime"
+                    record_processed_sig "$rel_path" "$current_size" "$current_mtime"
+                    enqueue_job "$target_rel_path" "$poster_rel_path" "transcoded" "h264" "$tgt_size" "$tgt_mtime" "$tgt_w" "$tgt_h" "$tgt_dur" "$current_size" "$rel_path" "$v_codec"
+                    LAST_COMPLETED_FILE="$target_rel_path"
+                    LAST_COMPLETED_STATUS="transcoded"
+                    LAST_COMPLETED_AT="$(date +%s)"
+                    LAST_ERROR=""
+                    if [ "$IS_SCANNING" = "true" ]; then
+                        write_status "scanning" "" ""
+                    else
+                        write_status "idle" "" ""
+                    fi
+                    return 0
                 fi
-                return 0
             fi
         fi
     fi

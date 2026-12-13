@@ -834,9 +834,10 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
             fast_shortcut_ok = False
 
             if not generate_poster:
+                poster_skip_note = "poster already exists" if bool(job.get("has_existing_poster")) else "posters disabled"
                 log_msg(
                     "INFO",
-                    f"[{site['name']}] Job #{job_id} {reason_label} (posters disabled); skipping download & upload for {rel_path}",
+                    f"[{site['name']}] Job #{job_id} {reason_label} ({poster_skip_note}); skipping download & upload for {rel_path}",
                 )
                 fast_shortcut_ok = True
             else:

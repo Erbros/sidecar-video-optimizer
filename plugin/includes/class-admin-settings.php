@@ -48,6 +48,7 @@ class SVOPT_Admin_Settings {
 		add_action( 'admin_post_svopt_process_queue', array( $this, 'handle_manual_queue_sync' ) );
 		add_action( 'admin_post_svopt_trigger_scan', array( $this, 'handle_manual_scan_trigger' ) );
 		add_action( 'admin_post_svopt_retry_failed', array( $this, 'handle_retry_failed' ) );
+		add_action( 'admin_post_svopt_clear_history', array( $this, 'handle_clear_history' ) );
 		add_action( 'admin_post_svopt_regenerate_secret', array( $this, 'handle_regenerate_secret' ) );
 		add_action( 'add_option_' . SVOPT_OPTION_KEY, array( $this, 'on_settings_added' ), 10, 2 );
 		add_action( 'update_option_' . SVOPT_OPTION_KEY, array( $this, 'on_settings_updated' ), 10, 2 );
@@ -83,18 +84,17 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Enqueue dashboard styles and live polling script for the settings page.
+	 * Enqueue dashboard styles and live action scripts for the settings page and admins on Media Library.
 	 *
 	 * @param string $hook_suffix Current admin page hook suffix.
 	 */
 	public function enqueue_admin_assets( $hook_suffix ) {
 		if ( 'upload.php' === $hook_suffix ) {
-			wp_enqueue_style(
-				'svopt-admin-dashboard',
-				plugins_url( 'assets/css/admin-dashboard.css', SVOPT_PLUGIN_FILE ),
-				array(),
-				SVOPT_VERSION
-			);
+			$settings = svopt_get_settings();
+			if ( ! current_user_can( 'manage_options' ) || empty( $settings['show_media_library_info'] ) ) {
+				return;
+			}
+			$this->enqueue_dashboard_assets();
 			return;
 		}
 
@@ -102,18 +102,25 @@ class SVOPT_Admin_Settings {
 			return;
 		}
 
+		$this->enqueue_dashboard_assets();
+	}
+
+	/**
+	 * Enqueue shared dashboard stylesheet, script, translations, and polling config.
+	 */
+	private function enqueue_dashboard_assets() {
 		wp_enqueue_style(
 			'svopt-admin-dashboard',
 			plugins_url( 'assets/css/admin-dashboard.css', SVOPT_PLUGIN_FILE ),
 			array(),
-			SVOPT_VERSION
+			svopt_get_asset_version( 'assets/css/admin-dashboard.css' )
 		);
 
 		wp_enqueue_script(
 			'svopt-admin-dashboard',
 			plugins_url( 'assets/js/admin-dashboard.js', SVOPT_PLUGIN_FILE ),
 			array( 'wp-api-fetch', 'wp-i18n' ),
-			SVOPT_VERSION,
+			svopt_get_asset_version( 'assets/js/admin-dashboard.js' ),
 			true
 		);
 
@@ -322,6 +329,12 @@ class SVOPT_Admin_Settings {
 			__( 'Hide Generated Posters from Media Library', 'sidecar-video-optimizer' ),
 			'svopt_poster_section',
 			__( 'Keep auto-generated -poster.jpg attachments hidden in the Media Library grid and list.', 'sidecar-video-optimizer' )
+		);
+		$this->add_checkbox_field(
+			'show_media_library_info',
+			__( 'Show Optimization Info in Media Library', 'sidecar-video-optimizer' ),
+			'svopt_poster_section',
+			__( 'Display the Video Optimization status, file size savings, and codec column in the Media Library list view.', 'sidecar-video-optimizer' )
 		);
 		$this->add_checkbox_field(
 			'optimize_video_preload',
@@ -602,6 +615,7 @@ class SVOPT_Admin_Settings {
 			'poster_position_percent'       => $this->clamp_int( $input['poster_position_percent'] ?? $defaults['poster_position_percent'], 0, 95 ),
 			'auto_featured_image'           => ! empty( $input['auto_featured_image'] ),
 			'hide_posters_in_media_library' => ! empty( $input['hide_posters_in_media_library'] ),
+			'show_media_library_info'       => ! empty( $input['show_media_library_info'] ),
 			'optimize_video_preload'        => ! empty( $input['optimize_video_preload'] ),
 		);
 
@@ -824,6 +838,23 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
+	 * Handle nonce-protected "Clear Optimization History" action.
+	 */
+	public function handle_clear_history() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'Unauthorized.', 'sidecar-video-optimizer' ) );
+		}
+
+		check_admin_referer( 'svopt_clear_history_action' );
+
+		$cleared_videos = $this->meta_sync->clear_optimization_history();
+		set_transient( 'svopt_clear_history_notice_' . get_current_user_id(), (int) $cleared_videos, 30 );
+
+		wp_safe_redirect( admin_url( 'options-general.php?page=sidecar-video-optimizer' ) );
+		exit;
+	}
+
+	/**
 	 * Handle nonce-protected "Regenerate Secret" action for Remote Worker Mode.
 	 */
 	public function handle_regenerate_secret() {
@@ -932,6 +963,21 @@ class SVOPT_Admin_Settings {
 						/* translators: %d: number of requeued failed jobs */
 						__( 'Requeued %d failed remote job(s) for retry.', 'sidecar-video-optimizer' ),
 						(int) $retried_failed
+					)
+				) .
+				'</p></div>';
+		}
+
+		$clear_history_key = 'svopt_clear_history_notice_' . get_current_user_id();
+		$cleared_count     = get_transient( $clear_history_key );
+		if ( false !== $cleared_count ) {
+			delete_transient( $clear_history_key );
+			echo '<div class="notice notice-success is-dismissible"><p>' .
+				esc_html(
+					sprintf(
+						/* translators: %d: number of video attachments whose history was cleared */
+						__( 'Optimization history cleared (%d video(s) reset to Not Yet Processed). No video files, poster images, or posts were deleted. You can now scan all videos or optimize individual videos against your current settings.', 'sidecar-video-optimizer' ),
+						(int) $cleared_count
 					)
 				) .
 				'</p></div>';
@@ -1225,6 +1271,24 @@ class SVOPT_Admin_Settings {
 
 					<span id="svopt-live-indicator" class="svopt-live-indicator"><?php esc_html_e( 'Live auto-refresh active', 'sidecar-video-optimizer' ); ?></span>
 				</div>
+
+				<div class="svopt-maintenance-row">
+					<p class="svopt-maintenance-copy">
+						<strong><?php esc_html_e( 'Re-evaluate After Lowering Settings:', 'sidecar-video-optimizer' ); ?></strong>
+						<?php esc_html_e( 'Clearing optimization history resets tracking status and savings counters so existing videos can be checked again against your current resolution and bitrate limits.', 'sidecar-video-optimizer' ); ?>
+						<strong><?php esc_html_e( 'No video files, poster images, or posts are deleted.', 'sidecar-video-optimizer' ); ?></strong>
+					</p>
+					<form
+						method="post"
+						action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>"
+						class="svopt-action-form"
+						data-svopt-confirm="<?php echo esc_attr__( "Clear optimization history for all videos?\n\nNo video files, poster images, or posts will be deleted. This only resets optimization status and savings counters so videos can be checked again against your current settings.", 'sidecar-video-optimizer' ); ?>"
+					>
+						<input type="hidden" name="action" value="svopt_clear_history" />
+						<?php wp_nonce_field( 'svopt_clear_history_action' ); ?>
+						<button type="submit" class="button svopt-clear-history-btn"><?php esc_html_e( 'Clear Optimization History', 'sidecar-video-optimizer' ); ?></button>
+					</form>
+				</div>
 			</div>
 
 			<?php if ( $is_remote ) : ?>
@@ -1271,18 +1335,9 @@ class SVOPT_Admin_Settings {
 						<?php else : ?>
 							<?php foreach ( $stats['recent_videos'] as $item ) : ?>
 								<?php
-								$v_status = (string) $item['status'];
-								if ( 'transcoded' === $v_status ) {
-									$status_text = __( 'Optimized', 'sidecar-video-optimizer' );
-								} elseif ( 'fast_path' === $v_status ) {
-									$status_text = __( 'Already Optimal', 'sidecar-video-optimizer' );
-								} elseif ( 'pending' === $v_status ) {
-									$status_text = __( 'Awaiting Sidecar', 'sidecar-video-optimizer' );
-								} elseif ( 'failed' === $v_status ) {
-									$status_text = __( 'Failed', 'sidecar-video-optimizer' );
-								} else {
-									$status_text = __( 'Not Yet Processed', 'sidecar-video-optimizer' );
-								}
+								$v_id         = (int) $item['id'];
+								$v_status     = (string) $item['status'];
+								$v_ext        = isset( $item['ext'] ) ? (string) $item['ext'] : '';
 								$v_last_error = ( 'failed' === $v_status && ! empty( $item['last_error'] ) ) ? (string) $item['last_error'] : '';
 								$orig_bytes   = (int) $item['orig_bytes'];
 								$opt_bytes    = (int) $item['opt_bytes'];
@@ -1298,12 +1353,7 @@ class SVOPT_Admin_Settings {
 								?>
 								<tr>
 									<td><a href="<?php echo esc_url( (string) $item['edit_url'] ); ?>"><?php echo esc_html( (string) $item['title'] ); ?></a></td>
-									<td>
-										<span class="svopt-badge <?php echo esc_attr( 'svopt-badge-' . $v_status ); ?>"><?php echo esc_html( $status_text ); ?></span>
-										<?php if ( '' !== $v_last_error ) : ?>
-											<div class="svopt-media-error"><?php echo esc_html( $v_last_error ); ?></div>
-										<?php endif; ?>
-									</td>
+									<td><?php $this->render_video_status_cell( $v_id, $v_status, $v_ext, $v_last_error, 'settings' ); ?></td>
 									<td><?php echo esc_html( $codec_pair ); ?></td>
 									<td><?php echo esc_html( $size_pair ); ?></td>
 									<td>
@@ -1385,24 +1435,36 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Register the Video Optimization column in the Media Library list view.
+	 * Register the Video Optimization column in the Media Library list view (administrators only).
 	 *
 	 * @param array<string, string> $columns Existing Media Library columns.
 	 * @return array<string, string>
 	 */
 	public function add_media_library_column( $columns ) {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return $columns;
+		}
+		$settings = svopt_get_settings();
+		if ( empty( $settings['show_media_library_info'] ) ) {
+			return $columns;
+		}
 		$columns['svopt_optimization'] = __( 'Video Optimization', 'sidecar-video-optimizer' );
 		return $columns;
 	}
 
 	/**
-	 * Render the read-only optimization status, size savings, and codec details for Media Library videos.
+	 * Render optimization status, inline action controls, size savings, and codec details for Media Library videos.
 	 *
 	 * @param string $column_name Current column key.
 	 * @param int    $post_id     Attachment post ID.
 	 */
 	public function render_media_library_column( $column_name, $post_id ) {
-		if ( 'svopt_optimization' !== $column_name ) {
+		if ( 'svopt_optimization' !== $column_name || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
+		$settings = svopt_get_settings();
+		if ( empty( $settings['show_media_library_info'] ) ) {
 			return;
 		}
 
@@ -1420,31 +1482,20 @@ class SVOPT_Admin_Settings {
 		$opt_codec    = sanitize_text_field( (string) get_post_meta( $post_id, '_svopt_opt_codec', true ) );
 		$orig_bytes   = (int) get_post_meta( $post_id, '_svopt_orig_size', true );
 		$opt_bytes    = (int) get_post_meta( $post_id, '_svopt_opt_size', true );
+		$attached     = (string) get_post_meta( $post_id, '_wp_attached_file', true );
+		$ext          = '' !== $attached ? strtolower( (string) pathinfo( $attached, PATHINFO_EXTENSION ) ) : '';
 
 		if ( '' !== $ver ) {
-			if ( 'fast_path' === $raw_status ) {
-				$badge_class = 'svopt-badge-fast_path';
-				$badge_label = __( 'Already optimal', 'sidecar-video-optimizer' );
-			} else {
-				$badge_class = 'svopt-badge-transcoded';
-				$badge_label = __( 'Optimized', 'sidecar-video-optimizer' );
-			}
+			$status = ( 'fast_path' === $raw_status ) ? 'fast_path' : 'transcoded';
 		} elseif ( 'pending' === $raw_status ) {
-			$badge_class = 'svopt-badge-pending';
-			$badge_label = __( 'Pending', 'sidecar-video-optimizer' );
+			$status = 'pending';
 		} elseif ( 'failed' === $raw_status ) {
-			$badge_class = 'svopt-badge-failed';
-			$badge_label = __( 'Failed', 'sidecar-video-optimizer' );
+			$status = 'failed';
 		} else {
-			$badge_class = 'svopt-badge-untracked';
-			$badge_label = __( 'Not optimized', 'sidecar-video-optimizer' );
+			$status = 'untracked';
 		}
 
-		echo '<span class="' . esc_attr( 'svopt-badge ' . $badge_class ) . '">' . esc_html( $badge_label ) . '</span>';
-
-		if ( '' === $ver && 'failed' === $raw_status && '' !== $last_error ) {
-			echo '<div class="svopt-media-error">' . esc_html( $last_error ) . '</div>';
-		}
+		$this->render_video_status_cell( $post_id, $status, $ext, $last_error, 'media' );
 
 		if ( '' !== $ver ) {
 			if ( $orig_bytes > 0 && $opt_bytes > 0 ) {
@@ -1482,6 +1533,72 @@ class SVOPT_Admin_Settings {
 				echo '<div class="svopt-media-meta"><code>' . esc_html( $opt_codec ) . '</code></div>';
 			}
 		}
+	}
+
+	/**
+	 * Render a shared status badge and interactive Optimize / Retry / Force Re-check wrapper.
+	 *
+	 * @param int    $video_id   Video attachment ID.
+	 * @param string $status     Status key (transcoded, fast_path, pending, failed, untracked).
+	 * @param string $ext        Lowercase file extension.
+	 * @param string $last_error Error summary when status is failed.
+	 * @param string $context    Display context ('settings' or 'media').
+	 */
+	private function render_video_status_cell( $video_id, $status, $ext, $last_error = '', $context = 'settings' ) {
+		$status = sanitize_key( (string) $status );
+		if ( '' === $status ) {
+			$status = 'untracked';
+		}
+
+		if ( 'transcoded' === $status ) {
+			$status_text = __( 'Optimized', 'sidecar-video-optimizer' );
+		} elseif ( 'fast_path' === $status ) {
+			$status_text = ( 'settings' === $context )
+				? __( 'Already Optimal', 'sidecar-video-optimizer' )
+				: __( 'Already optimal', 'sidecar-video-optimizer' );
+		} elseif ( 'pending' === $status ) {
+			$status_text = ( 'settings' === $context )
+				? __( 'Awaiting Sidecar', 'sidecar-video-optimizer' )
+				: __( 'Pending', 'sidecar-video-optimizer' );
+		} elseif ( 'failed' === $status ) {
+			$status_text = __( 'Failed', 'sidecar-video-optimizer' );
+		} else {
+			$status      = 'untracked';
+			$status_text = ( 'settings' === $context )
+				? __( 'Not Yet Processed', 'sidecar-video-optimizer' )
+				: __( 'Not optimized', 'sidecar-video-optimizer' );
+		}
+		?>
+		<div
+			class="svopt-status-cell"
+			data-svopt-video-id="<?php echo esc_attr( (string) (int) $video_id ); ?>"
+			data-svopt-status="<?php echo esc_attr( $status ); ?>"
+			data-svopt-ext="<?php echo esc_attr( strtolower( (string) $ext ) ); ?>"
+			data-svopt-context="<?php echo esc_attr( $context ); ?>"
+		>
+			<div class="svopt-status-line">
+				<?php if ( 'transcoded' === $status || 'fast_path' === $status ) : ?>
+					<button
+						type="button"
+						class="<?php echo esc_attr( 'svopt-badge svopt-badge-' . $status . ' svopt-badge-clickable' ); ?>"
+						data-svopt-action="prompt-recheck"
+						title="<?php echo esc_attr__( 'Click to force re-check against current settings', 'sidecar-video-optimizer' ); ?>"
+						aria-expanded="false"
+					><?php echo esc_html( $status_text ); ?></button>
+				<?php else : ?>
+					<span class="<?php echo esc_attr( 'svopt-badge svopt-badge-' . $status ); ?>"><?php echo esc_html( $status_text ); ?></span>
+					<?php if ( 'untracked' === $status ) : ?>
+						<button type="button" class="button button-small svopt-inline-action-btn" data-svopt-action="optimize"><?php esc_html_e( 'Optimize', 'sidecar-video-optimizer' ); ?></button>
+					<?php elseif ( 'failed' === $status ) : ?>
+						<button type="button" class="button button-small svopt-inline-action-btn" data-svopt-action="retry"><?php esc_html_e( 'Retry', 'sidecar-video-optimizer' ); ?></button>
+					<?php endif; ?>
+				<?php endif; ?>
+			</div>
+			<?php if ( 'failed' === $status && '' !== $last_error ) : ?>
+				<div class="svopt-media-error"><?php echo esc_html( $last_error ); ?></div>
+			<?php endif; ?>
+		</div>
+		<?php
 	}
 
 	/**

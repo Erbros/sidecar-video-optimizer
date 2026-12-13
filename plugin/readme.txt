@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.1.1
+Stable tag: 2.2.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,13 @@ Video uploads continue normally without errors. Newly uploaded videos are marked
 
 == Changelog ==
 
+= 2.2.0 =
+* Added per-video **Optimize** (with first-click inline confirmation), **Retry**, and clickable **Optimized / Already Optimal -> Force Re-check** controls in both Settings activity and the Media Library column (administrators only).
+* Added **Clear Optimization History** in Settings to reset tracking status and savings counters without deleting any video files, poster images, or posts.
+* Updated both the Docker worker and WordPress pre-check so previously `wp-optimized` MP4s are re-transcoded when resolution or bitrate limits are lowered while still fast-pathing videos within current limits.
+* Added a Settings toggle to show or hide the **Video Optimization** column in the Media Library (enabled by default).
+* Added `filemtime`-based cache-busting to plugin admin and editor JS/CSS assets, and improved remote worker logging when skipping poster extraction for videos that already have a poster.
+
 = 2.1.1 =
 * Preserved existing custom Featured Images / poster thumbnails assigned to video attachments instead of overwriting them (skips poster extraction in Remote Mode and removes unused auto-extracted `-poster.jpg` files in Local Mode).
 
@@ -92,6 +99,9 @@ Video uploads continue normally without errors. Newly uploaded videos are marked
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 2.2.0 =
+Adds per-video Optimize, Retry, and Force Re-check controls in Settings and the Media Library (admins only), a Clear Optimization History action, and automatic re-evaluation when resolution or bitrate limits are lowered.
 
 = 2.1.0 =
 Transcoding, format, poster, and startup scan settings are now configured exclusively in WordPress Settings and no longer via Docker ENV variables (only host, hardware, logging, and remote connection ENV variables remain).
