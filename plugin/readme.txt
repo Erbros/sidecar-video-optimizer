@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.0.3
+Stable tag: 3.0.4
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,12 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 
 == Changelog ==
 
+= 3.0.4 =
+* Added a direct lossless H.264 remux path (`h264_copy`) when a video's H.264 stream is already web-compliant and within `Fast-Path Max Bitrate`, avoiding unnecessary GPU/CPU video re-encoding when only stripping unsupported tracks (`apac`), fixing containers (`.mov`/`.ts`), or normalizing audio to 48 kHz stereo AAC.
+
+= 3.0.3 =
+* Fixed transcoding failures on newer iPhone videos carrying Apple Spatial Audio (`apac`) or other undecodable tracks by filtering streams via FFmpeg's available decoders, mapping decodable video/audio streams by explicit stream index, falling back to `-an` if no decodable audio track exists, and isolating poster extraction with `-an -sn -dn`.
+
 = 3.0.2 =
 * Fixed Force Re-check and bitrate limit evaluation: removed hidden `+8% + 256 kbps` bitrate slack so `Fast-Path Max Bitrate` checks exact video stream bitrate (only accounting for audio bitrate + container overhead when falling back to container bitrate).
 * Unified fast-path eligibility so both newly uploaded H.264 MP4s and previously `wp-optimized` MP4s check against `Fast-Path Max Bitrate` consistently, while `Transcode Max Bitrate` strictly controls the encoder ceiling when transcoding.
@@ -114,6 +120,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.0.4 =
+Directly remuxes already-compliant H.264 streams within Fast-Path Max Bitrate without re-encoding video, and fixes iPhone Spatial Audio (apac) transcoding failures.
 
 = 3.0.2 =
 Enforces exact Fast-Path Max Bitrate checks consistently for both new uploads and Force Re-check, runs direct ffprobe inspection in Local Mode, and clarifies bitrate setting descriptions.

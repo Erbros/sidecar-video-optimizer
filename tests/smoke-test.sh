@@ -641,4 +641,36 @@ PROBE_P2="$(ffprobe -v quiet -print_format json -show_streams "$CASE_P2")"
 test "$(printf '%s' "$PROBE_P2" | jq -r '[.streams[] | select(.codec_type=="video")][0].codec_name')" = "h264"
 test "$(printf '%s' "$PROBE_P2" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "0"
 
+# P3: Compliant H.264 MP4 within Fast-Path Max Bitrate carrying an extra apac track -> direct lossless h264_copy remux (no video re-encode)
+CASE_P3="$TEST_DIR/2026/12/compliant_h264_with_apac.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+  -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=2" \
+  -map 0:v:0 -map 1:a:0 -map 2:a:0 \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -c:a aac -ac 2 -ar 48000 -b:a 128k \
+  -f mp4 "$CASE_P3"
+python3 -c '
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+idx = data.find(b"mp4a")
+assert idx > 0
+data[idx:idx+4] = b"apac"
+esds = data.find(b"esds", idx, idx + 200)
+assert esds > 0
+data[esds:esds+4] = b"apca"
+open(p, "wb").write(data)
+' "$CASE_P3"
+
+"$WATCH_SCRIPT" --process-once "$CASE_P3"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "h264_copy"
+PROBE_P3="$(ffprobe -v quiet -print_format json -show_format -show_streams "$CASE_P3")"
+test "$(printf '%s' "$PROBE_P3" | jq -r '[.streams[] | select(.codec_type=="video")][0].codec_name')" = "h264"
+test "$(printf '%s' "$PROBE_P3" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "1"
+test "$(printf '%s' "$PROBE_P3" | jq -r '[.streams[] | select(.codec_type=="audio")][0].codec_name')" = "aac"
+test "$(printf '%s' "$PROBE_P3" | jq -r '.format.tags.comment // ""')" = "wp-optimized"
+
 echo "CI_SMOKE_TEST_PASSED"

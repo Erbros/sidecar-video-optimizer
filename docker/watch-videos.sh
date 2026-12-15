@@ -1286,6 +1286,25 @@ process_video() {
     local encoded_codec=""
     local transcode_ok="false"
 
+    # Tier -1: Direct lossless H.264 remux when video stream is already web-compliant and within Fast-Path Max Bitrate
+    # (e.g. strips unsupported audio tracks like iPhone apac, fixes .mov/qt container, or normalizes audio without re-encoding video)
+    if [ "$video_stream_compatible" = "true" ] && [ "$format_compatible" != "true" ] && bitrate_within_cap "$CFG_MAX_BITRATE" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate"; then
+        log_msg "INFO" "Remuxing compatible H.264 stream losslessly (h264_copy, ${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}): $rel_path -> $target_rel_path"
+        write_status "processing" "$rel_path" "h264_copy"
+        if run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe \
+            -i "$filepath" \
+            -map "0:${v_index}" -c:v copy \
+            "${audio_args[@]}" \
+            -dn -sn -map_metadata -1 -metadata comment=wp-optimized -movflags +faststart \
+            -f mp4 "$tmp_out" && [ -s "$tmp_out" ]; then
+            transcode_ok="true"
+            encoded_codec="h264_copy"
+        else
+            rm -f -- "$tmp_out"
+            log_msg "INFO" "Lossless H.264 remux unavailable for ${rel_path} — falling back to video transcode"
+        fi
+    fi
+
     local max_rate buf_size vaapi_avg_rate
     max_rate="${CFG_TRANSCODE_MAX_BITRATE:-6000000}"
     if ! [ "$max_rate" -ge 500000 ] 2>/dev/null; then
@@ -1308,12 +1327,14 @@ process_video() {
         vaapi_avg_rate=500000
     fi
 
-    detect_vaapi_available
-    detect_nvenc_available
-    compute_hw_accel_label
+    if [ "$transcode_ok" != "true" ]; then
+        detect_vaapi_available
+        detect_nvenc_available
+        compute_hw_accel_label
+    fi
 
     # Tier 0: NVIDIA NVENC hardware acceleration (CUDA/NVENC when GPU & driver are exposed)
-    if [ "$NVENC_AVAILABLE" = "true" ] && [ "$CFG_PREFER_VAAPI" = "true" ]; then
+    if [ "$transcode_ok" != "true" ] && [ "$NVENC_AVAILABLE" = "true" ] && [ "$CFG_PREFER_VAAPI" = "true" ]; then
         local nvenc_vf="scale=${out_w}:${out_h}:flags=lanczos,format=yuv420p"
         log_msg "INFO" "Transcoding with h264_nvenc (preset=${NVENC_PRESET}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps)"
         write_status "processing" "$rel_path" "h264_nvenc"
@@ -1541,7 +1562,7 @@ process_video() {
         return 0
     fi
 
-    if [ "$video_stream_compatible" = "true" ] && [ "$format_compatible" != "true" ] && [ "$new_size" -ge "$current_size" ] 2>/dev/null; then
+    if [ "$encoded_codec" != "h264_copy" ] && [ "$video_stream_compatible" = "true" ] && [ "$format_compatible" != "true" ] && [ "$new_size" -ge "$current_size" ] 2>/dev/null; then
         local tmp_remux="${tmp_out}.remux"
         register_tmp "$tmp_remux"
         rm -f -- "$tmp_remux"
