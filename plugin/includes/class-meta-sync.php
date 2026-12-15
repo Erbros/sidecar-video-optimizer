@@ -836,26 +836,33 @@ class SVOPT_Meta_Sync {
 		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
 
 		$result = array(
-			'mode'                  => $mode,
-			'uploads_mounted'       => null,
-			'uploads_missing'       => false,
-			'online'                => false,
-			'state'                 => 'offline',
-			'worker_id'             => '',
-			'current_file'          => '',
-			'current_codec'         => '',
-			'vaapi_available'       => false,
-			'vaapi_vendor'          => 'unknown',
-			'nvenc_available'       => false,
-			'hw_accel_label'        => __( 'CPU libx264', 'sidecar-video-optimizer' ),
-			'vaapi_device'          => '',
-			'cpu_cores'             => '',
-			'started_at'            => 0,
-			'heartbeat_age'         => null,
-			'last_completed_file'   => '',
-			'last_completed_status' => '',
-			'last_completed_at'     => 0,
-			'last_error'            => '',
+			'mode'                      => $mode,
+			'uploads_mounted'           => null,
+			'uploads_missing'           => false,
+			'online'                    => false,
+			'state'                     => 'offline',
+			'worker_id'                 => '',
+			'plugin_version'            => SVOPT_VERSION,
+			'min_worker_version'        => SVOPT_MIN_WORKER_VERSION,
+			'worker_version'            => '',
+			'worker_min_plugin_version' => '',
+			'version_compatible'        => true,
+			'version_mismatch'          => '',
+			'version_mismatch_message'  => '',
+			'current_file'              => '',
+			'current_codec'             => '',
+			'vaapi_available'           => false,
+			'vaapi_vendor'              => 'unknown',
+			'nvenc_available'           => false,
+			'hw_accel_label'            => __( 'CPU libx264', 'sidecar-video-optimizer' ),
+			'vaapi_device'              => '',
+			'cpu_cores'                 => '',
+			'started_at'                => 0,
+			'heartbeat_age'             => null,
+			'last_completed_file'       => '',
+			'last_completed_status'     => '',
+			'last_completed_at'         => 0,
+			'last_error'                => '',
 		);
 
 		$data = get_option( SVOPT_Remote_API::STATUS_OPTION, array() );
@@ -870,12 +877,26 @@ class SVOPT_Meta_Sync {
 		$uploads_mounted = array_key_exists( 'uploads_mounted', $data ) && null !== $data['uploads_mounted']
 			? (bool) $data['uploads_mounted']
 			: null;
+		$worker_version  = isset( $data['worker_version'] ) ? svopt_sanitize_version_string( $data['worker_version'] ) : '';
+		$worker_min_plg  = isset( $data['worker_min_plugin_version'] ) ? svopt_sanitize_version_string( $data['worker_min_plugin_version'] ) : '';
+		$compat          = $online
+			? svopt_evaluate_version_compatibility( $worker_version, $worker_min_plg )
+			: array(
+				'compatible' => true,
+				'mismatch'   => '',
+				'message'    => '',
+			);
 
-		$result['online']                = $online;
-		$result['state']                 = $online ? $raw_state : 'offline';
-		$result['uploads_mounted']       = $uploads_mounted;
-		$result['uploads_missing']       = ( $online && 'local' === $mode && false === $uploads_mounted );
-		$result['worker_id']             = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
+		$result['online']                    = $online;
+		$result['state']                     = $online ? $raw_state : 'offline';
+		$result['uploads_mounted']           = $uploads_mounted;
+		$result['uploads_missing']           = ( $online && 'local' === $mode && false === $uploads_mounted );
+		$result['worker_id']                 = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
+		$result['worker_version']            = $worker_version;
+		$result['worker_min_plugin_version'] = $worker_min_plg;
+		$result['version_compatible']        = ! empty( $compat['compatible'] );
+		$result['version_mismatch']          = (string) ( $compat['mismatch'] ?? '' );
+		$result['version_mismatch_message']  = (string) ( $compat['message'] ?? '' );
 		$result['current_file']          = isset( $data['current_file'] ) ? sanitize_text_field( (string) $data['current_file'] ) : '';
 		$result['current_codec']         = isset( $data['current_codec'] ) ? sanitize_text_field( (string) $data['current_codec'] ) : '';
 		$result['vaapi_available']       = ! empty( $data['vaapi_available'] );

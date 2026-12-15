@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.0.4
+Stable tag: 3.1.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 
 == Changelog ==
 
+= 3.1.0 =
+* Added bidirectional plugin/worker version compatibility checks (`SVOPT_MIN_WORKER_VERSION` in WordPress and `MIN_PLUGIN_VERSION` in the Docker worker) exchanged on every heartbeat, with live version mismatch banners on Settings and Plugins screens, rate-limited warnings in Docker logs, HTTP 426 claim protection when mismatched, and connected worker version display in the dashboard and `wp svopt status`.
+
 = 3.0.4 =
 * Added a direct lossless H.264 remux path (`h264_copy`) when a video's H.264 stream is already web-compliant and within `Fast-Path Max Bitrate`, avoiding unnecessary GPU/CPU video re-encoding when only stripping unsupported tracks (`apac`), fixing containers (`.mov`/`.ts`), or normalizing audio to 48 kHz stereo AAC.
 
@@ -120,6 +123,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.1.0 =
+Adds two-way plugin and Docker worker version compatibility checks with clear warnings in both WordPress Admin and container logs whenever either side is too old.
 
 = 3.0.4 =
 Directly remuxes already-compliant H.264 streams within Fast-Path Max Bitrate without re-encoding video, and fixes iPhone Spatial Audio (apac) transcoding failures.

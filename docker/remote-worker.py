@@ -34,6 +34,8 @@ DEFAULT_JOB_HEARTBEAT_SEC = 30
 DEFAULT_CHUNK_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024 * 1024  # 10 GB hard safety ceiling
 USER_AGENT = "SidecarVideoOptimizerWorker/3.0"
+MIN_PLUGIN_VERSION = "3.0.0"
+VERSION_WARN_REPEAT_SEC = 300
 
 STOP_EVENT = threading.Event()
 ACTIVE_CHILD = None
@@ -76,6 +78,80 @@ def safe_join_under(base_dir, rel_path):
     if not target_real.startswith(base_real + os.sep):
         raise ValueError(f"Path escapes working directory: {rel_path!r}")
     return target_real
+
+
+def get_worker_version():
+    """Return the baked container version (e.g. '3.1.0', 'beta', or 'dev')."""
+    raw = os.environ.get("SVOPT_WORKER_VERSION", "dev").strip()
+    return raw or "dev"
+
+
+def parse_semver_tuple(raw):
+    """Parse leading X.Y.Z semver tuple from a version string, or return None."""
+    if not raw:
+        return None
+    clean = str(raw).strip().lstrip("vV")
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", clean)
+    if not match:
+        return None
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def format_version_label(raw):
+    """Format a version string cleanly ('3.1.0' -> 'v3.1.0', 'beta' -> 'beta')."""
+    clean = str(raw or "").strip()
+    if not clean:
+        return "unknown"
+    return f"v{clean}" if clean[0].isdigit() else clean
+
+
+def evaluate_version_compatibility(
+    worker_version,
+    min_plugin_version,
+    plugin_version="",
+    min_worker_version="",
+    server_mismatch="",
+):
+    """Check bidirectional plugin/worker version compatibility and return (mismatch_code, message)."""
+    worker_ver = str(worker_version or "").strip() or "dev"
+    min_plg = str(min_plugin_version or "").strip()
+    plugin_ver = str(plugin_version or "").strip()
+    min_wrk = str(min_worker_version or "").strip()
+    srv_mm = str(server_mismatch or "").strip().lower()
+
+    is_dev_worker = worker_ver.lower() in ("dev", "beta")
+    worker_tuple = parse_semver_tuple(worker_ver)
+    min_worker_tuple = parse_semver_tuple(min_wrk)
+
+    if srv_mm == "worker_too_old" or (
+        not is_dev_worker
+        and worker_tuple is not None
+        and min_worker_tuple is not None
+        and worker_tuple < min_worker_tuple
+    ):
+        req_label = format_version_label(min_wrk) if min_wrk else "newer"
+        plg_label = format_version_label(plugin_ver) if plugin_ver else "current"
+        return (
+            "worker_too_old",
+            f"Docker worker {format_version_label(worker_ver)} is too old for WordPress plugin {plg_label} "
+            f"(requires worker >= {req_label}). Update your Docker container image; skipping job claim.",
+        )
+
+    min_plugin_tuple = parse_semver_tuple(min_plg)
+    effective_plugin_tuple = parse_semver_tuple(plugin_ver) if plugin_ver else (3, 0, 0)
+    if srv_mm == "plugin_too_old" or (
+        min_plugin_tuple is not None
+        and effective_plugin_tuple is not None
+        and effective_plugin_tuple < min_plugin_tuple
+    ):
+        plg_label = format_version_label(plugin_ver) if plugin_ver else "(pre-3.1)"
+        return (
+            "plugin_too_old",
+            f"WordPress plugin {plg_label} is too old for Docker worker {format_version_label(worker_ver)} "
+            f"(requires plugin >= {format_version_label(min_plg)}). Update the Sidecar Video Optimizer plugin in WordPress; skipping job claim.",
+        )
+
+    return ("", "")
 
 
 def get_max_download_bytes():
@@ -1128,6 +1204,9 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
     hw = detect_hw_accel()
     vaapi_device = os.environ.get("VAAPI_DEVICE", "/dev/dri/renderD128")
     cpu_cores = os.environ.get("CPU_CORES", "") or "all"
+    worker_version = get_worker_version()
+    version_warnings = cycle_state.setdefault("version_warnings", {}) if isinstance(cycle_state, dict) else {}
+    version_mismatches = {}
 
     for site in sites:
         if STOP_EVENT.is_set():
@@ -1143,6 +1222,8 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
                 f"{REST_NAMESPACE}/worker/heartbeat",
                 payload={
                     "worker_id": worker_id,
+                    "worker_version": worker_version,
+                    "min_plugin_version": MIN_PLUGIN_VERSION,
                     "uploads_mounted": site_uploads_mounted,
                     "state": "idle",
                     "vaapi_available": hw["vaapi_available"],
@@ -1159,6 +1240,28 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
         except Exception as exc:
             log_msg("WARN", f"[{site['name']}] Heartbeat failed: {exc}")
             continue
+
+        mismatch_code, mismatch_msg = evaluate_version_compatibility(
+            worker_version=worker_version,
+            min_plugin_version=MIN_PLUGIN_VERSION,
+            plugin_version=hb.get("plugin_version") or "",
+            min_worker_version=hb.get("min_worker_version") or "",
+            server_mismatch=hb.get("version_mismatch") or "",
+        )
+        if mismatch_code:
+            version_mismatches[site["name"]] = mismatch_code
+            now_ts = time.time()
+            prev = version_warnings.get(site["name"])
+            if not prev or prev[0] != mismatch_code or (now_ts - prev[1]) >= VERSION_WARN_REPEAT_SEC:
+                log_msg("WARN", f"[{site['name']}] {mismatch_msg}")
+                version_warnings[site["name"]] = (mismatch_code, now_ts)
+            continue
+        if site["name"] in version_warnings:
+            version_warnings.pop(site["name"], None)
+            log_msg(
+                "INFO",
+                f"[{site['name']}] Version compatibility restored (worker={format_version_label(worker_version)}, plugin={format_version_label(hb.get('plugin_version') or '')})",
+            )
 
         raw_site_mode = str(hb.get("mode") or "remote").strip().lower()
         site_mode = "local" if raw_site_mode == "local" else "remote"
@@ -1190,7 +1293,12 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
                 site,
                 "POST",
                 f"{REST_NAMESPACE}/worker/claim",
-                payload={"worker_id": worker_id, "mode": site_mode},
+                payload={
+                    "worker_id": worker_id,
+                    "mode": site_mode,
+                    "worker_version": worker_version,
+                    "min_plugin_version": MIN_PLUGIN_VERSION,
+                },
                 worker_id=worker_id,
                 timeout=20,
             )
@@ -1213,6 +1321,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
 
     if isinstance(cycle_state, dict):
         cycle_state["has_local"] = has_local_site
+        cycle_state["version_mismatches"] = version_mismatches
 
     return processed_any
 
@@ -1254,10 +1363,11 @@ def main():
         cleanup_orphaned_local_tmp_files(uploads_dir)
 
     hw = detect_hw_accel()
+    worker_version = get_worker_version()
     site_list = ", ".join(f"{s['name']}={s['url']}" for s in sites)
     log_msg(
         "INFO",
-        f"Starting worker '{worker_id}' for {len(sites)} site(s) ({site_list}) uploads_mounted={uploads_mounted} HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
+        f"Starting worker '{worker_id}' ({format_version_label(worker_version)}, min_plugin=v{MIN_PLUGIN_VERSION}) for {len(sites)} site(s) ({site_list}) uploads_mounted={uploads_mounted} HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
     )
 
     last_active_at = 0.0
@@ -1296,6 +1406,8 @@ def main():
                 f"{REST_NAMESPACE}/worker/heartbeat",
                 payload={
                     "worker_id": worker_id,
+                    "worker_version": worker_version,
+                    "min_plugin_version": MIN_PLUGIN_VERSION,
                     "uploads_mounted": uploads_mounted if is_primary else False,
                     "state": "stopped",
                 },

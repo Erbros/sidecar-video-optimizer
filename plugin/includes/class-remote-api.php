@@ -371,19 +371,27 @@ class SVOPT_Remote_API {
 			$raw_state = 'paused';
 		}
 
+		$worker_version     = isset( $params['worker_version'] ) ? svopt_sanitize_version_string( $params['worker_version'] ) : '';
+		$min_plugin_version = isset( $params['min_plugin_version'] ) ? svopt_sanitize_version_string( $params['min_plugin_version'] ) : '';
+		$compat             = svopt_evaluate_version_compatibility( $worker_version, $min_plugin_version );
+
 		$update = array(
-			'state'           => $raw_state,
-			'worker_id'       => $worker_id,
-			'uploads_mounted' => $uploads_mounted,
-			'vaapi_available' => ! empty( $params['vaapi_available'] ),
-			'vaapi_vendor'    => isset( $params['vaapi_vendor'] ) ? sanitize_key( (string) $params['vaapi_vendor'] ) : '',
-			'nvenc_available' => ! empty( $params['nvenc_available'] ),
-			'hw_accel_label'  => isset( $params['hw_accel_label'] ) ? sanitize_text_field( (string) $params['hw_accel_label'] ) : '',
-			'vaapi_device'    => isset( $params['vaapi_device'] ) ? sanitize_text_field( (string) $params['vaapi_device'] ) : '',
-			'cpu_cores'       => isset( $params['cpu_cores'] ) ? sanitize_text_field( (string) $params['cpu_cores'] ) : '',
-			'started_at'      => isset( $params['started_at'] ) ? (int) $params['started_at'] : (int) ( $params['worker_started_at'] ?? 0 ),
-			'current_file'    => isset( $params['current_file'] ) ? sanitize_text_field( (string) $params['current_file'] ) : '',
-			'current_codec'   => isset( $params['current_codec'] ) ? sanitize_text_field( (string) $params['current_codec'] ) : '',
+			'state'                     => $raw_state,
+			'worker_id'                 => $worker_id,
+			'worker_version'            => $worker_version,
+			'worker_min_plugin_version' => $min_plugin_version,
+			'version_compatible'        => (bool) $compat['compatible'],
+			'version_mismatch'          => (string) $compat['mismatch'],
+			'uploads_mounted'           => $uploads_mounted,
+			'vaapi_available'           => ! empty( $params['vaapi_available'] ),
+			'vaapi_vendor'              => isset( $params['vaapi_vendor'] ) ? sanitize_key( (string) $params['vaapi_vendor'] ) : '',
+			'nvenc_available'           => ! empty( $params['nvenc_available'] ),
+			'hw_accel_label'            => isset( $params['hw_accel_label'] ) ? sanitize_text_field( (string) $params['hw_accel_label'] ) : '',
+			'vaapi_device'              => isset( $params['vaapi_device'] ) ? sanitize_text_field( (string) $params['vaapi_device'] ) : '',
+			'cpu_cores'                 => isset( $params['cpu_cores'] ) ? sanitize_text_field( (string) $params['cpu_cores'] ) : '',
+			'started_at'                => isset( $params['started_at'] ) ? (int) $params['started_at'] : (int) ( $params['worker_started_at'] ?? 0 ),
+			'current_file'              => isset( $params['current_file'] ) ? sanitize_text_field( (string) $params['current_file'] ) : '',
+			'current_codec'             => isset( $params['current_codec'] ) ? sanitize_text_field( (string) $params['current_codec'] ) : '',
 		);
 
 		if ( array_key_exists( 'last_error', $params ) ) {
@@ -394,12 +402,16 @@ class SVOPT_Remote_API {
 
 		return rest_ensure_response(
 			array(
-				'ok'              => true,
-				'mode'            => $mode,
-				'enabled'         => ! empty( $settings['enabled'] ),
-				'pending_jobs'    => $this->job_queue->get_pending_count(),
-				'max_chunk_bytes' => $this->get_max_chunk_bytes(),
-				'settings'        => $this->get_worker_settings_payload(),
+				'ok'                 => true,
+				'mode'               => $mode,
+				'enabled'            => ! empty( $settings['enabled'] ),
+				'pending_jobs'       => $this->job_queue->get_pending_count(),
+				'max_chunk_bytes'    => $this->get_max_chunk_bytes(),
+				'plugin_version'     => SVOPT_VERSION,
+				'min_worker_version' => SVOPT_MIN_WORKER_VERSION,
+				'version_compatible' => (bool) $compat['compatible'],
+				'version_mismatch'   => (string) $compat['mismatch'],
+				'settings'           => $this->get_worker_settings_payload(),
 			)
 		);
 	}
@@ -424,6 +436,28 @@ class SVOPT_Remote_API {
 		}
 
 		$worker_id = $this->get_worker_id( $request );
+		$status_opt = get_option( self::STATUS_OPTION, array() );
+		$status_opt = is_array( $status_opt ) ? $status_opt : array();
+		$claim_worker_version = ( is_array( $params ) && array_key_exists( 'worker_version', $params ) )
+			? svopt_sanitize_version_string( $params['worker_version'] )
+			: ( isset( $status_opt['worker_version'] ) ? svopt_sanitize_version_string( $status_opt['worker_version'] ) : '' );
+		$claim_min_plugin_ver = ( is_array( $params ) && array_key_exists( 'min_plugin_version', $params ) )
+			? svopt_sanitize_version_string( $params['min_plugin_version'] )
+			: ( isset( $status_opt['worker_min_plugin_version'] ) ? svopt_sanitize_version_string( $status_opt['worker_min_plugin_version'] ) : '' );
+		$claim_compat = svopt_evaluate_version_compatibility( $claim_worker_version, $claim_min_plugin_ver );
+		if ( empty( $claim_compat['compatible'] ) ) {
+			return new WP_Error(
+				'svopt_version_mismatch',
+				(string) $claim_compat['message'],
+				array(
+					'status'             => 426,
+					'version_mismatch'   => (string) $claim_compat['mismatch'],
+					'plugin_version'     => SVOPT_VERSION,
+					'min_worker_version' => SVOPT_MIN_WORKER_VERSION,
+				)
+			);
+		}
+
 		$chunk_cap = $this->get_max_chunk_bytes();
 		$cfg       = $this->get_worker_settings_payload();
 

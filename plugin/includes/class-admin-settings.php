@@ -722,7 +722,24 @@ class SVOPT_Admin_Settings {
 		}
 
 		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
-		if ( ! $screen || 'settings_page_sidecar-video-optimizer' !== $screen->id ) {
+		if ( ! $screen ) {
+			return;
+		}
+
+		if ( 'plugins' === $screen->id ) {
+			$sidecar = $this->meta_sync->get_sidecar_status();
+			if ( ! empty( $sidecar['online'] ) && empty( $sidecar['version_compatible'] ) && ! empty( $sidecar['version_mismatch_message'] ) ) {
+				$settings_url = admin_url( 'options-general.php?page=sidecar-video-optimizer' );
+				echo '<div class="notice notice-error"><p><strong>' .
+					esc_html__( 'Sidecar Video Optimizer:', 'sidecar-video-optimizer' ) . '</strong> ' .
+					esc_html( (string) $sidecar['version_mismatch_message'] ) . ' ' .
+					'<a href="' . esc_url( $settings_url ) . '">' . esc_html__( 'Open Settings', 'sidecar-video-optimizer' ) . '</a>' .
+					'</p></div>';
+			}
+			return;
+		}
+
+		if ( 'settings_page_sidecar-video-optimizer' !== $screen->id ) {
 			return;
 		}
 
@@ -861,11 +878,17 @@ class SVOPT_Admin_Settings {
 		$encoder_label   = ! empty( $sidecar['hw_accel_label'] )
 			? (string) $sidecar['hw_accel_label']
 			: ( ! empty( $sidecar['vaapi_available'] ) ? __( 'VAAPI GPU', 'sidecar-video-optimizer' ) : __( 'CPU libx264', 'sidecar-video-optimizer' ) );
-		$heartbeat_age   = $sidecar['heartbeat_age'];
-		$last_error      = (string) ( $sidecar['last_error'] ?? '' );
-		$uploads_missing = ! empty( $sidecar['uploads_missing'] );
-		$uploads_msg     = $uploads_missing
+		$heartbeat_age        = $sidecar['heartbeat_age'];
+		$last_error           = (string) ( $sidecar['last_error'] ?? '' );
+		$uploads_missing      = ! empty( $sidecar['uploads_missing'] );
+		$uploads_msg          = $uploads_missing
 			? __( 'WordPress is set to Local Mode, but the connected Docker container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote Worker below.', 'sidecar-video-optimizer' )
+			: '';
+		$version_mismatch_msg = ( ! empty( $sidecar['online'] ) && empty( $sidecar['version_compatible'] ) )
+			? (string) ( $sidecar['version_mismatch_message'] ?? '' )
+			: '';
+		$worker_ver_label     = ! empty( $sidecar['worker_version'] )
+			? svopt_format_version_label( (string) $sidecar['worker_version'] )
 			: '';
 
 		if ( 'processing' === $state ) {
@@ -976,6 +999,10 @@ class SVOPT_Admin_Settings {
 				<p><?php echo '' !== $uploads_msg ? esc_html( $uploads_msg ) : ''; ?></p>
 			</div>
 
+			<div id="svopt-version-mismatch" class="notice notice-error inline svopt-inline-error"<?php echo '' === $version_mismatch_msg ? ' hidden' : ''; ?>>
+				<p><?php echo '' !== $version_mismatch_msg ? esc_html( $version_mismatch_msg ) : ''; ?></p>
+			</div>
+
 			<div id="svopt-last-error" class="notice notice-warning inline svopt-inline-error"<?php echo '' === $last_error ? ' hidden' : ''; ?>>
 				<p><?php echo '' !== $last_error ? esc_html( $last_error ) : ''; ?></p>
 			</div>
@@ -1016,7 +1043,7 @@ class SVOPT_Admin_Settings {
 						</tr>
 						<tr>
 							<td><strong><?php esc_html_e( 'Worker Container', 'sidecar-video-optimizer' ); ?></strong></td>
-							<td id="svopt-row-sidecar"><?php echo esc_html( $this->format_sidecar_state_label( $state ) . ' · ' . $encoder_label ); ?></td>
+							<td id="svopt-row-sidecar"><?php echo esc_html( $this->format_sidecar_state_label( $state ) . ' · ' . $encoder_label . ( '' !== $worker_ver_label ? ' · ' . $worker_ver_label : '' ) ); ?></td>
 						</tr>
 						<tr>
 							<td><strong><?php esc_html_e( 'Current Activity', 'sidecar-video-optimizer' ); ?></strong></td>

@@ -92,6 +92,20 @@ class SVOPT_CLI_Commands {
 				'value'  => (string) ( $sidecar['state'] ?? 'offline' ),
 			),
 			array(
+				'metric' => 'plugin_version',
+				'value'  => defined( 'SVOPT_VERSION' ) ? SVOPT_VERSION : '',
+			),
+			array(
+				'metric' => 'worker_version',
+				'value'  => ! empty( $sidecar['worker_version'] ) ? (string) $sidecar['worker_version'] : 'unknown',
+			),
+			array(
+				'metric' => 'version_status',
+				'value'  => ( ! empty( $sidecar['online'] ) && empty( $sidecar['version_compatible'] ) )
+					? (string) ( $sidecar['version_mismatch_message'] ?: $sidecar['version_mismatch'] )
+					: 'compatible',
+			),
+			array(
 				'metric' => 'hw_accel',
 				'value'  => (string) ( $sidecar['hw_accel_label'] ?? 'CPU libx264' ),
 			),

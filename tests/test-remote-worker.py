@@ -33,12 +33,25 @@ WORKER = load_worker_module()
 
 
 class MockWordPressState:
-    def __init__(self, secret, job_spec, max_chunk_bytes=65536, mode="remote", uploads_dir=None):
+    def __init__(
+        self,
+        secret,
+        job_spec,
+        max_chunk_bytes=65536,
+        mode="remote",
+        uploads_dir=None,
+        plugin_version="3.1.0",
+        min_worker_version="3.0.0",
+        version_mismatch="",
+    ):
         self.secret = secret
         self.job_spec = job_spec
         self.max_chunk_bytes = max_chunk_bytes
         self.mode = mode
         self.uploads_dir = uploads_dir
+        self.plugin_version = plugin_version
+        self.min_worker_version = min_worker_version
+        self.version_mismatch = version_mismatch
         self.claimed = False
         self.seen_nonces = set()
         self.heartbeats = []
@@ -182,6 +195,10 @@ def make_handler(state):
                         "enabled": True,
                         "pending_jobs": pending,
                         "max_chunk_bytes": state.max_chunk_bytes,
+                        "plugin_version": state.plugin_version,
+                        "min_worker_version": state.min_worker_version,
+                        "version_compatible": not bool(state.version_mismatch),
+                        "version_mismatch": state.version_mismatch,
                         "settings": state.job_spec["settings"],
                     },
                 )
@@ -1117,6 +1134,103 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             srv_s.server_close()
             srv_u.shutdown()
             srv_u.server_close()
+
+    def test_bidirectional_version_compatibility_warnings_and_claim_blocking(self):
+        # 1. Pure helper checks for all combinations
+        self.assertEqual(
+            WORKER.evaluate_version_compatibility("3.1.0", "3.0.0", "3.1.0", "3.0.0")[0],
+            "",
+        )
+        self.assertEqual(
+            WORKER.evaluate_version_compatibility("dev", "3.0.0", "3.1.0", "4.0.0")[0],
+            "",
+        )
+        self.assertEqual(
+            WORKER.evaluate_version_compatibility("beta", "3.0.0", "3.1.0", "4.0.0")[0],
+            "",
+        )
+        code_old_w, msg_old_w = WORKER.evaluate_version_compatibility("3.0.4", "3.0.0", "4.0.0", "4.0.0")
+        self.assertEqual(code_old_w, "worker_too_old")
+        self.assertIn("v3.0.4", msg_old_w)
+        self.assertIn("v4.0.0", msg_old_w)
+
+        code_old_p, msg_old_p = WORKER.evaluate_version_compatibility("4.0.0", "4.0.0", "3.1.0", "3.0.0")
+        self.assertEqual(code_old_p, "plugin_too_old")
+        self.assertIn("v3.1.0", msg_old_p)
+        self.assertIn("v4.0.0", msg_old_p)
+
+        # Pre-3.1 plugin omitting plugin_version fails when worker requires > 3.0.0
+        code_legacy_p, msg_legacy_p = WORKER.evaluate_version_compatibility("4.0.0", "3.1.0", "", "")
+        self.assertEqual(code_legacy_p, "plugin_too_old")
+        self.assertIn("pre-3.1", msg_legacy_p)
+
+        # 2. Live poll cycle: worker_too_old and plugin_too_old both record heartbeat and block claim
+        dummy_clip = os.path.join(self.tmpdir, "dummy.mp4")
+        with open(dummy_clip, "wb") as fh:
+            fh.write(b"\x00\x00\x00\x18ftypisom")
+
+        job_spec = {
+            "id": 901,
+            "attachment_id": 901,
+            "rel_path": "2026/12/dummy.mp4",
+            "source_file": dummy_clip,
+            "output_dir": self.tmpdir,
+            "settings": {"enabled": True},
+        }
+        state_worker_old = MockWordPressState(
+            secret="a" * 64,
+            mode="remote",
+            job_spec=job_spec,
+            plugin_version="4.0.0",
+            min_worker_version="4.0.0",
+            version_mismatch="worker_too_old",
+        )
+        state_plugin_old = MockWordPressState(
+            secret="b" * 64,
+            mode="remote",
+            job_spec=job_spec,
+            plugin_version="2.2.0",
+            min_worker_version="3.0.0",
+            version_mismatch="",
+        )
+
+        srv_wo = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_worker_old))
+        srv_po = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_plugin_old))
+        t_wo = threading.Thread(target=srv_wo.serve_forever, daemon=True)
+        t_po = threading.Thread(target=srv_po.serve_forever, daemon=True)
+        t_wo.start()
+        t_po.start()
+        try:
+            os.environ["ALLOW_INSECURE_HTTP"] = "true"
+            os.environ["SVOPT_WORKER_VERSION"] = "3.1.0"
+            work_dir = os.path.join(self.tmpdir, "work-ver")
+            os.makedirs(work_dir, exist_ok=True)
+
+            sites = [
+                {"name": "site-worker-old", "url": f"http://127.0.0.1:{srv_wo.server_port}", "secret": state_worker_old.secret, "is_primary": True},
+                {"name": "site-plugin-old", "url": f"http://127.0.0.1:{srv_po.server_port}", "secret": state_plugin_old.secret, "is_primary": False},
+            ]
+            cycle_state = {}
+            ran = WORKER.run_poll_cycle(
+                sites,
+                "ver-test-worker",
+                int(time.time()),
+                work_dir,
+                WATCH_SCRIPT_PATH,
+                cycle_state=cycle_state,
+            )
+            self.assertFalse(ran)
+            self.assertFalse(state_worker_old.claimed)
+            self.assertFalse(state_plugin_old.claimed)
+            self.assertEqual(state_worker_old.heartbeats[0].get("worker_version"), "3.1.0")
+            self.assertEqual(state_worker_old.heartbeats[0].get("min_plugin_version"), WORKER.MIN_PLUGIN_VERSION)
+            self.assertEqual(cycle_state.get("version_mismatches", {}).get("site-worker-old"), "worker_too_old")
+            self.assertEqual(cycle_state.get("version_mismatches", {}).get("site-plugin-old"), "plugin_too_old")
+        finally:
+            srv_wo.shutdown()
+            srv_wo.server_close()
+            srv_po.shutdown()
+            srv_po.server_close()
 
 
 if __name__ == "__main__":

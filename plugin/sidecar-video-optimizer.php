@@ -3,7 +3,7 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           3.0.4
+ * Version:           3.1.0
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
@@ -16,7 +16,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '3.0.4' );
+define( 'SVOPT_VERSION', '3.1.0' );
+define( 'SVOPT_MIN_WORKER_VERSION', '3.0.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SVOPT_OPTION_KEY', 'svopt_settings' );
@@ -490,6 +491,136 @@ function svopt_get_filesystem() {
 	}
 
 	return $wp_filesystem instanceof WP_Filesystem_Base ? $wp_filesystem : null;
+}
+
+/**
+ * Sanitize a reported plugin/worker version string (e.g. "3.1.0", "v3.1.0", "beta", "dev").
+ *
+ * @param mixed $raw Raw version string.
+ * @return string
+ */
+function svopt_sanitize_version_string( $raw ) {
+	$clean = trim( (string) $raw );
+	if ( '' === $clean ) {
+		return '';
+	}
+	$clean = preg_replace( '/[^a-zA-Z0-9._\-+]/', '', $clean );
+	return substr( (string) $clean, 0, 32 );
+}
+
+/**
+ * Extract the leading major.minor.patch semver tuple from a version string.
+ *
+ * @param string $raw Version string (e.g. "v3.1.0-beta").
+ * @return string Semver string "X.Y.Z" or empty string when non-numeric (e.g. "dev"/"beta").
+ */
+function svopt_extract_semver( $raw ) {
+	$clean = ltrim( trim( (string) $raw ), 'vV' );
+	if ( preg_match( '/^(\d+\.\d+\.\d+)/', $clean, $matches ) ) {
+		return $matches[1];
+	}
+	return '';
+}
+
+/**
+ * Format a version label cleanly for human-readable status messages ("3.1.0" -> "v3.1.0", "beta" -> "beta").
+ *
+ * @param string $raw Sanitized version string.
+ * @return string
+ */
+function svopt_format_version_label( $raw ) {
+	$clean = trim( (string) $raw );
+	if ( '' === $clean ) {
+		return '';
+	}
+	if ( preg_match( '/^\d/', $clean ) ) {
+		return 'v' . $clean;
+	}
+	return $clean;
+}
+
+/**
+ * Evaluate bidirectional compatibility between the WordPress plugin and the connected Docker worker.
+ *
+ * Checks both directions so both WordPress Admin and Docker logs can warn no matter which side is outdated:
+ * - worker_too_old: connected worker is older than the plugin's minimum required worker version.
+ * - plugin_too_old: WordPress plugin is older than the worker's minimum required plugin version.
+ *
+ * @param string      $worker_version            Reported worker version (empty for pre-3.1 workers, or "dev"/"beta"/"X.Y.Z").
+ * @param string      $worker_min_plugin_version Minimum plugin version required by the connected worker.
+ * @param string|null $plugin_version            Optional plugin version override (defaults to SVOPT_VERSION).
+ * @param string|null $min_worker_version        Optional minimum worker version override (defaults to SVOPT_MIN_WORKER_VERSION).
+ * @return array<string, mixed>
+ */
+function svopt_evaluate_version_compatibility(
+	$worker_version = '',
+	$worker_min_plugin_version = '',
+	$plugin_version = null,
+	$min_worker_version = null
+) {
+	$plugin_ver     = svopt_sanitize_version_string( null !== $plugin_version ? $plugin_version : SVOPT_VERSION );
+	$min_worker_ver = svopt_sanitize_version_string( null !== $min_worker_version ? $min_worker_version : SVOPT_MIN_WORKER_VERSION );
+	$worker_ver     = svopt_sanitize_version_string( $worker_version );
+	$worker_min_plg = svopt_sanitize_version_string( $worker_min_plugin_version );
+
+	$result = array(
+		'compatible'                => true,
+		'mismatch'                  => '',
+		'plugin_version'            => $plugin_ver,
+		'min_worker_version'        => $min_worker_ver,
+		'worker_version'            => $worker_ver,
+		'worker_min_plugin_version' => $worker_min_plg,
+		'message'                   => '',
+	);
+
+	$min_worker_sem = svopt_extract_semver( $min_worker_ver );
+	$worker_lower   = strtolower( $worker_ver );
+	$is_dev_worker  = in_array( $worker_lower, array( 'dev', 'beta' ), true );
+
+	if ( '' !== $min_worker_sem && ! $is_dev_worker ) {
+		// Pre-3.1 containers did not report worker_version; treat empty as 3.0.0 so existing
+		// 3.0.x containers remain compatible until a breaking release raises SVOPT_MIN_WORKER_VERSION.
+		$effective_worker_sem = '' !== $worker_ver ? svopt_extract_semver( $worker_ver ) : '3.0.0';
+		if ( '' !== $effective_worker_sem && version_compare( $effective_worker_sem, $min_worker_sem, '<' ) ) {
+			$result['compatible'] = false;
+			$result['mismatch']   = 'worker_too_old';
+			if ( '' !== $worker_ver ) {
+				$result['message'] = sprintf(
+					/* translators: 1: connected Docker worker version, 2: WordPress plugin version, 3: minimum required worker version */
+					__( 'Version mismatch: Docker worker %1$s is too old for plugin v%2$s (requires worker >= v%3$s). Update your Docker container image; job processing is paused.', 'sidecar-video-optimizer' ),
+					svopt_format_version_label( $worker_ver ),
+					$plugin_ver,
+					$min_worker_sem
+				);
+			} else {
+				$result['message'] = sprintf(
+					/* translators: 1: WordPress plugin version, 2: minimum required worker version */
+					__( 'Version mismatch: Connected Docker worker is too old for plugin v%1$s (requires worker >= v%2$s). Update your Docker container image; job processing is paused.', 'sidecar-video-optimizer' ),
+					$plugin_ver,
+					$min_worker_sem
+				);
+			}
+			return $result;
+		}
+	}
+
+	$plugin_sem     = svopt_extract_semver( $plugin_ver );
+	$min_plugin_sem = svopt_extract_semver( $worker_min_plg );
+	if ( '' !== $plugin_sem && '' !== $min_plugin_sem && version_compare( $plugin_sem, $min_plugin_sem, '<' ) ) {
+		$result['compatible'] = false;
+		$result['mismatch']   = 'plugin_too_old';
+		$worker_label         = '' !== $worker_ver ? svopt_format_version_label( $worker_ver ) : __( '(unknown version)', 'sidecar-video-optimizer' );
+		$result['message']    = sprintf(
+			/* translators: 1: WordPress plugin version, 2: connected Docker worker version, 3: minimum required plugin version */
+			__( 'Version mismatch: WordPress plugin v%1$s is too old for Docker worker %2$s (requires plugin >= v%3$s). Update the Sidecar Video Optimizer plugin in WordPress; job processing is paused.', 'sidecar-video-optimizer' ),
+			$plugin_ver,
+			$worker_label,
+			$min_plugin_sem
+		);
+		return $result;
+	}
+
+	return $result;
 }
 
 /**

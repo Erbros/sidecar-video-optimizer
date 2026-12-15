@@ -478,6 +478,25 @@
 			}
 		}
 
+		var versionBox = byId( 'svopt-version-mismatch' );
+		if ( versionBox ) {
+			var versionP = versionBox.querySelector( 'p' );
+			var versionMsg = sidecar.online && sidecar.version_compatible === false && sidecar.version_mismatch_message
+				? String( sidecar.version_mismatch_message )
+				: '';
+			if ( versionMsg ) {
+				if ( versionP ) {
+					versionP.textContent = versionMsg;
+				}
+				versionBox.hidden = false;
+			} else {
+				if ( versionP ) {
+					versionP.textContent = '';
+				}
+				versionBox.hidden = true;
+			}
+		}
+
 		var errBox = byId( 'svopt-last-error' );
 		if ( errBox ) {
 			var errP = errBox.querySelector( 'p' );
@@ -494,9 +513,11 @@
 			}
 		}
 
+		var workerVer = sidecar.worker_version ? String( sidecar.worker_version ).trim() : '';
+		var workerVerLabel = workerVer ? ( /^\d/.test( workerVer ) ? 'v' + workerVer : workerVer ) : '';
 		setText(
 			'svopt-row-sidecar',
-			stateLabel( state ) + ' · ' + encoder
+			stateLabel( state ) + ' · ' + encoder + ( workerVerLabel ? ' · ' + workerVerLabel : '' )
 		);
 
 		var activity = __( 'Idle', 'sidecar-video-optimizer' );
