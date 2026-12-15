@@ -13,6 +13,7 @@ class SVOPT_Remote_API {
 
 	const REST_NAMESPACE          = 'sidecar-video-optimizer/v1';
 	const SECRET_OPTION           = 'svopt_remote_secret';
+	const STAGING_KEY_OPTION      = 'svopt_staging_key';
 	const STATUS_OPTION           = 'svopt_remote_worker_status';
 	const MAX_CLOCK_SKEW_SEC      = 300;
 	const DEFAULT_MAX_CHUNK_BYTES = 5242880; // 5 MB.
@@ -84,7 +85,8 @@ class SVOPT_Remote_API {
 		try {
 			$secret = bin2hex( random_bytes( 32 ) );
 		} catch ( Exception $e ) {
-			$secret = hash_hmac( 'sha256', wp_generate_password( 64, true, true ) . microtime( true ), wp_salt( 'auth' ) );
+			$entropy = wp_generate_password( 64, true, true ) . '|' . uniqid( '', true ) . '|' . microtime( true );
+			$secret  = hash( 'sha256', $entropy );
 		}
 
 		update_option( self::SECRET_OPTION, $secret, false );
@@ -196,18 +198,11 @@ class SVOPT_Remote_API {
 	 */
 	public function verify_worker_request( WP_REST_Request $request ) {
 		$settings = svopt_get_settings();
-		if ( 'remote' !== ( $settings['mode'] ?? 'local' ) ) {
-			return new WP_Error(
-				'svopt_remote_disabled',
-				__( 'Remote worker mode is not enabled in Sidecar Video Optimizer settings.', 'sidecar-video-optimizer' ),
-				array( 'status' => 403 )
-			);
-		}
 
 		if ( empty( $settings['allow_insecure_http'] ) && ! is_ssl() ) {
 			return new WP_Error(
 				'svopt_https_required',
-				__( 'HTTPS is required for remote worker requests.', 'sidecar-video-optimizer' ),
+				__( 'HTTPS is required for worker requests. Enable "Allow HTTP" in Sidecar Video Optimizer settings for local Docker or LAN connections.', 'sidecar-video-optimizer' ),
 				array( 'status' => 403 )
 			);
 		}
@@ -216,7 +211,7 @@ class SVOPT_Remote_API {
 		if ( '' === $secret ) {
 			return new WP_Error(
 				'svopt_missing_secret',
-				__( 'Remote worker secret is not configured.', 'sidecar-video-optimizer' ),
+				__( 'Worker shared secret is not configured.', 'sidecar-video-optimizer' ),
 				array( 'status' => 503 )
 			);
 		}
@@ -260,11 +255,13 @@ class SVOPT_Remote_API {
 			return new WP_Error( 'svopt_body_hash_mismatch', __( 'Request payload SHA-256 mismatch.', 'sidecar-video-optimizer' ), array( 'status' => 401 ) );
 		}
 
-		$nonce_key = 'svopt_nonce_' . md5( $nonce );
-		if ( get_transient( $nonce_key ) ) {
+		$reserved = $this->job_queue->reserve_nonce( $nonce, self::MAX_CLOCK_SKEW_SEC * 2 );
+		if ( is_wp_error( $reserved ) ) {
+			return $reserved;
+		}
+		if ( true !== $reserved ) {
 			return new WP_Error( 'svopt_replayed_nonce', __( 'Request nonce already used.', 'sidecar-video-optimizer' ), array( 'status' => 401 ) );
 		}
-		set_transient( $nonce_key, 1, self::MAX_CLOCK_SKEW_SEC * 2 );
 
 		return true;
 	}
@@ -357,17 +354,19 @@ class SVOPT_Remote_API {
 	}
 
 	/**
-	 * Handle remote worker heartbeat and return current site settings + pending count.
+	 * Handle worker heartbeat and return current site mode, settings, and pending count.
 	 *
 	 * @param WP_REST_Request $request REST request.
 	 * @return WP_REST_Response
 	 */
 	public function handle_heartbeat( WP_REST_Request $request ) {
-		$params    = $request->get_json_params();
-		$params    = is_array( $params ) ? $params : array();
-		$settings  = svopt_get_settings();
-		$worker_id = $this->get_worker_id( $request );
-		$raw_state = isset( $params['state'] ) ? sanitize_key( (string) $params['state'] ) : 'idle';
+		$params      = $request->get_json_params();
+		$params      = is_array( $params ) ? $params : array();
+		$settings    = svopt_get_settings();
+		$mode        = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$worker_id   = $this->get_worker_id( $request );
+		$worker_mode = isset( $params['mode'] ) ? sanitize_key( (string) $params['mode'] ) : '';
+		$raw_state   = isset( $params['state'] ) ? sanitize_key( (string) $params['state'] ) : 'idle';
 		if ( empty( $settings['enabled'] ) && 'processing' !== $raw_state ) {
 			$raw_state = 'paused';
 		}
@@ -375,6 +374,7 @@ class SVOPT_Remote_API {
 		$update = array(
 			'state'           => $raw_state,
 			'worker_id'       => $worker_id,
+			'worker_mode'     => in_array( $worker_mode, array( 'local', 'remote' ), true ) ? $worker_mode : '',
 			'vaapi_available' => ! empty( $params['vaapi_available'] ),
 			'vaapi_vendor'    => isset( $params['vaapi_vendor'] ) ? sanitize_key( (string) $params['vaapi_vendor'] ) : '',
 			'nvenc_available' => ! empty( $params['nvenc_available'] ),
@@ -395,7 +395,7 @@ class SVOPT_Remote_API {
 		return rest_ensure_response(
 			array(
 				'ok'              => true,
-				'mode'            => 'remote',
+				'mode'            => $mode,
 				'enabled'         => ! empty( $settings['enabled'] ),
 				'pending_jobs'    => $this->job_queue->get_pending_count(),
 				'max_chunk_bytes' => $this->get_max_chunk_bytes(),
@@ -408,10 +408,21 @@ class SVOPT_Remote_API {
 	 * Atomically claim the next pending job for the calling worker.
 	 *
 	 * @param WP_REST_Request $request REST request.
-	 * @return WP_REST_Response
+	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle_claim( WP_REST_Request $request ) {
-		$settings  = svopt_get_settings();
+		$settings    = svopt_get_settings();
+		$mode        = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$params      = $request->get_json_params();
+		$worker_mode = is_array( $params ) && ! empty( $params['mode'] ) ? sanitize_key( (string) $params['mode'] ) : '';
+		if ( in_array( $worker_mode, array( 'local', 'remote' ), true ) && $worker_mode !== $mode ) {
+			return new WP_Error(
+				'svopt_mode_mismatch',
+				__( 'Worker mode does not match the Operating Mode configured in WordPress settings.', 'sidecar-video-optimizer' ),
+				array( 'status' => 409 )
+			);
+		}
+
 		$worker_id = $this->get_worker_id( $request );
 		$chunk_cap = $this->get_max_chunk_bytes();
 		$cfg       = $this->get_worker_settings_payload();
@@ -429,6 +440,7 @@ class SVOPT_Remote_API {
 			return rest_ensure_response(
 				array(
 					'job'             => null,
+					'mode'            => $mode,
 					'enabled'         => false,
 					'max_chunk_bytes' => $chunk_cap,
 					'settings'        => $cfg,
@@ -436,8 +448,7 @@ class SVOPT_Remote_API {
 			);
 		}
 
-		$paths = svopt_get_upload_paths();
-		$job   = null;
+		$job = null;
 
 		for ( $attempt = 0; $attempt < 5; $attempt++ ) {
 			$candidate = $this->job_queue->claim_next_job( $worker_id );
@@ -462,8 +473,10 @@ class SVOPT_Remote_API {
 
 			$precheck          = SVOPT_Upload_Handler::evaluate_remote_precheck( $abs_path, $settings );
 			$mp4_meta          = is_array( $precheck['meta'] ) ? $precheck['meta'] : array();
-			$already_optimized = ! empty( $precheck['skip'] );
-			$skip_reason       = (string) ( $precheck['reason'] ?? '' );
+			$raw_skip_reason   = (string) ( $precheck['reason'] ?? '' );
+			$already_optimized = ( 'wp_optimized_tag' === $raw_skip_reason )
+				|| ( 'remote' === $mode && 'remote_bitrate_fast_path' === $raw_skip_reason );
+			$skip_reason       = $already_optimized ? $raw_skip_reason : '';
 
 			$width    = (int) ( $mp4_meta['width'] ?? 0 );
 			$height   = (int) ( $mp4_meta['height'] ?? 0 );
@@ -537,6 +550,7 @@ class SVOPT_Remote_API {
 		return rest_ensure_response(
 			array(
 				'job'             => $job,
+				'mode'            => $mode,
 				'enabled'         => true,
 				'max_chunk_bytes' => $chunk_cap,
 				'settings'        => $cfg,
@@ -545,12 +559,21 @@ class SVOPT_Remote_API {
 	}
 
 	/**
-	 * Prepare authenticated raw binary download (with HTTP Range support) for a claimed job.
+	 * Prepare authenticated raw binary download (with HTTP Range support) for a claimed job in Remote Mode.
 	 *
 	 * @param WP_REST_Request $request REST request.
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle_download( WP_REST_Request $request ) {
+		$settings = svopt_get_settings();
+		if ( 'remote' !== ( $settings['mode'] ?? 'local' ) ) {
+			return new WP_Error(
+				'svopt_local_mode_no_transfer',
+				__( 'Video download endpoint is disabled in Local Mode; read files directly from /uploads.', 'sidecar-video-optimizer' ),
+				array( 'status' => 403 )
+			);
+		}
+
 		$job_id    = (int) $request['id'];
 		$worker_id = $this->get_worker_id( $request );
 		$job       = $this->job_queue->get_claimed_job( $job_id, $worker_id );
@@ -662,12 +685,15 @@ class SVOPT_Remote_API {
 		$paths       = svopt_get_upload_paths();
 		$real_base   = realpath( $paths['basedir'] );
 		$real_file   = realpath( (string) $data['file'] );
+		$slug_dir    = false !== $real_base ? $real_base . DIRECTORY_SEPARATOR . 'sidecar-video-optimizer' : '';
 		$svopt_dir   = false !== $real_base ? $real_base . DIRECTORY_SEPARATOR . '.svopt' : '';
 		$remote_dir  = false !== $real_base ? $real_base . DIRECTORY_SEPARATOR . '.svopt-remote-tmp' : '';
 		$in_uploads  = ( false !== $real_base && false !== $real_file && 0 === strpos( $real_file, $real_base . DIRECTORY_SEPARATOR ) );
 		$is_internal = (
 			false !== $real_file &&
 			(
+				$real_file === $slug_dir ||
+				0 === strpos( $real_file, $slug_dir . DIRECTORY_SEPARATOR ) ||
 				$real_file === $svopt_dir ||
 				0 === strpos( $real_file, $svopt_dir . DIRECTORY_SEPARATOR ) ||
 				$real_file === $remote_dir ||
@@ -783,12 +809,21 @@ class SVOPT_Remote_API {
 	}
 
 	/**
-	 * Receive and store a binary video upload chunk inside temporary staging directory.
+	 * Receive and store a binary video upload chunk inside temporary staging directory (Remote Mode only).
 	 *
 	 * @param WP_REST_Request $request REST request.
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle_chunk( WP_REST_Request $request ) {
+		$settings = svopt_get_settings();
+		if ( 'remote' !== ( $settings['mode'] ?? 'local' ) ) {
+			return new WP_Error(
+				'svopt_local_mode_no_transfer',
+				__( 'Chunk upload endpoint is disabled in Local Mode; write files directly to /uploads.', 'sidecar-video-optimizer' ),
+				array( 'status' => 403 )
+			);
+		}
+
 		$job_id    = (int) $request['id'];
 		$worker_id = $this->get_worker_id( $request );
 		$job       = $this->job_queue->get_claimed_job( $job_id, $worker_id );
@@ -829,12 +864,12 @@ class SVOPT_Remote_API {
 			return new WP_Error( 'svopt_fs_unavailable', __( 'WordPress filesystem unavailable.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
 		}
 
-		$stage_dir = $this->ensure_stage_dir( $fs, $job_id );
+		$stage_dir = $this->ensure_stage_dir( $fs, $job );
 		if ( '' === $stage_dir ) {
 			return new WP_Error( 'svopt_stage_dir_error', __( 'Could not create staging directory.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
 		}
 
-		$chunk_file = $stage_dir . '/chunk-' . sprintf( '%06d', $chunk_index ) . '.bin';
+		$chunk_file = $this->get_chunk_file_path( $stage_dir, $job, $chunk_index );
 		if ( ! $fs->put_contents( $chunk_file, $body, FS_CHMOD_FILE ) ) {
 			return new WP_Error( 'svopt_chunk_write_error', __( 'Failed writing chunk to disk.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
 		}
@@ -851,7 +886,8 @@ class SVOPT_Remote_API {
 	}
 
 	/**
-	 * Finalize job: assemble & verify chunked MP4, save poster, and synchronize WordPress metadata.
+	 * Finalize job: verify local in-place files (Local Mode) or assemble chunked MP4 (Remote Mode),
+	 * validate poster image, and synchronize WordPress metadata.
 	 *
 	 * @param WP_REST_Request $request REST request.
 	 * @return WP_REST_Response|WP_Error
@@ -874,9 +910,23 @@ class SVOPT_Remote_API {
 			return new WP_Error( 'svopt_invalid_json', __( 'Invalid completion payload.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
 		}
 
-		$fs = svopt_get_filesystem();
-		if ( ! $fs ) {
-			return new WP_Error( 'svopt_fs_unavailable', __( 'WordPress filesystem unavailable.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
+		$settings        = svopt_get_settings();
+		$is_local        = ( 'remote' !== ( $settings['mode'] ?? 'local' ) );
+		$local_files_req = ! empty( $params['local_files'] );
+
+		if ( $is_local && ! $local_files_req ) {
+			return new WP_Error(
+				'svopt_local_files_required',
+				__( 'WordPress is in Local Mode; worker must complete jobs with local_files enabled.', 'sidecar-video-optimizer' ),
+				array( 'status' => 400 )
+			);
+		}
+		if ( ! $is_local && $local_files_req ) {
+			return new WP_Error(
+				'svopt_mode_mismatch',
+				__( 'WordPress is in Remote Mode; local_files completion is not permitted.', 'sidecar-video-optimizer' ),
+				array( 'status' => 400 )
+			);
 		}
 
 		$paths           = svopt_get_upload_paths();
@@ -884,95 +934,168 @@ class SVOPT_Remote_API {
 		$source_dir_rel  = dirname( $source_rel_path );
 		$source_dir_rel  = ( '.' === $source_dir_rel || '' === $source_dir_rel ) ? '' : trim( $source_dir_rel, '/' );
 
-		$status      = isset( $params['status'] ) ? sanitize_key( (string) $params['status'] ) : 'transcoded';
-		$status      = ( 'fast_path' === $status ) ? 'fast_path' : 'transcoded';
-		$stage_dir   = $paths['remote_tmp_dir'] . '/job-' . $job_id;
-
-		if ( 'transcoded' === $status ) {
-			$source_info     = pathinfo( $source_rel_path );
-			$desired_mp4     = ( isset( $source_info['filename'] ) ? $source_info['filename'] : 'video' ) . '.mp4';
-			$source_ext      = isset( $source_info['extension'] ) ? strtolower( $source_info['extension'] ) : '';
-			$target_dir_abs  = '' !== $source_dir_rel ? $paths['basedir'] . '/' . $source_dir_rel : $paths['basedir'];
-
-			if ( 'mp4' === $source_ext ) {
-				$target_rel_path = $source_rel_path;
-			} else {
-				$unique_mp4      = wp_unique_filename( $target_dir_abs, $desired_mp4 );
-				$target_rel_path = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $unique_mp4 ) : $unique_mp4;
-			}
-		} else {
-			$target_rel_path = $source_rel_path;
-		}
-
-		$target_abs_path = svopt_resolve_upload_path( $target_rel_path, false );
-		if ( '' === $target_abs_path ) {
-			return new WP_Error( 'svopt_invalid_target_path', __( 'Invalid target video path.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
-		}
-
-		if ( 'transcoded' === $status ) {
-			$chunk_total  = isset( $params['chunk_total'] ) ? (int) $params['chunk_total'] : 0;
-			$video_sha256 = strtolower( trim( (string) ( $params['video_sha256'] ?? '' ) ) );
-
-			if ( $chunk_total < 1 || $chunk_total > self::MAX_CHUNK_COUNT || ! preg_match( '/^[a-f0-9]{64}$/', $video_sha256 ) ) {
-				return new WP_Error( 'svopt_invalid_video_manifest', __( 'Invalid video chunk total or SHA-256.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
-			}
-
-			$assembled = $this->assemble_and_verify_chunks( $stage_dir, $chunk_total, $video_sha256 );
-			if ( is_wp_error( $assembled ) ) {
-				return $assembled;
-			}
-
-			$mp4_info = SVOPT_Upload_Handler::inspect_mp4_metadata( $assembled );
-			if ( empty( $mp4_info['valid_mp4'] ) ) {
-				wp_delete_file( $assembled );
-				return new WP_Error( 'svopt_invalid_mp4', __( 'Assembled video is not a valid MP4 container.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
-			}
-
-			wp_mkdir_p( dirname( $target_abs_path ) );
-			if ( ! $fs->move( $assembled, $target_abs_path, true ) ) {
-				wp_delete_file( $assembled );
-				return new WP_Error( 'svopt_move_failed', __( 'Failed placing assembled video file.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
-			}
-		} elseif ( ! file_exists( $target_abs_path ) ) {
-			return new WP_Error( 'svopt_source_missing', __( 'Fast-path source file no longer exists.', 'sidecar-video-optimizer' ), array( 'status' => 404 ) );
-		}
+		$status = isset( $params['status'] ) ? sanitize_key( (string) $params['status'] ) : 'transcoded';
+		$status = ( 'fast_path' === $status ) ? 'fast_path' : 'transcoded';
 
 		$att_id              = (int) ( $job['attachment_id'] ?? 0 );
 		$existing_thumb_id   = $att_id > 0 ? (int) get_post_thumbnail_id( $att_id ) : 0;
 		$has_existing_poster = ( $existing_thumb_id > 0 && 'attachment' === get_post_type( $existing_thumb_id ) );
+		$poster_rel_path     = '';
 
-		$poster_rel_path = '';
-		if ( ! $has_existing_poster && ! empty( $params['poster_base64'] ) ) {
-			$poster_raw = base64_decode( (string) $params['poster_base64'], true );
-			$poster_sha = strtolower( trim( (string) ( $params['poster_sha256'] ?? '' ) ) );
-
-			if ( false === $poster_raw || strlen( $poster_raw ) > self::DEFAULT_MAX_CHUNK_BYTES ) {
-				return new WP_Error( 'svopt_invalid_poster', __( 'Invalid poster image payload.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
-			}
-			if ( '' !== $poster_sha && ! hash_equals( hash( 'sha256', $poster_raw ), $poster_sha ) ) {
-				return new WP_Error( 'svopt_poster_hash_mismatch', __( 'Poster SHA-256 mismatch.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
-			}
-			$is_valid_jpeg = ( strlen( $poster_raw ) >= 3 && "\xFF\xD8\xFF" === substr( $poster_raw, 0, 3 ) );
-			if ( $is_valid_jpeg && function_exists( 'getimagesizefromstring' ) ) {
-				$img_info      = getimagesizefromstring( $poster_raw );
-				$is_valid_jpeg = ( is_array( $img_info ) && isset( $img_info[2] ) && IMAGETYPE_JPEG === (int) $img_info[2] && (int) $img_info[0] > 0 && (int) $img_info[1] > 0 );
-			}
-			if ( ! $is_valid_jpeg ) {
-				return new WP_Error( 'svopt_invalid_poster_image', __( 'Poster payload is not a valid JPEG image.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+		if ( $is_local ) {
+			if ( 'transcoded' === $status ) {
+				$source_info = pathinfo( $source_rel_path );
+				$source_ext  = isset( $source_info['extension'] ) ? strtolower( $source_info['extension'] ) : '';
+				if ( 'mp4' === $source_ext ) {
+					$expected_target_rel = $source_rel_path;
+				} else {
+					$desired_mp4         = ( isset( $source_info['filename'] ) ? $source_info['filename'] : 'video' ) . '.mp4';
+					$expected_target_rel = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $desired_mp4 ) : $desired_mp4;
+				}
+			} else {
+				$expected_target_rel = $source_rel_path;
 			}
 
-			$target_info     = pathinfo( $target_rel_path );
-			$poster_filename = ( isset( $target_info['filename'] ) ? $target_info['filename'] : 'video' ) . '-poster.jpg';
-			$poster_rel_path = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $poster_filename ) : $poster_filename;
-			$poster_abs_path = svopt_resolve_upload_path( $poster_rel_path, false );
-
-			if ( '' === $poster_abs_path || ! $fs->put_contents( $poster_abs_path, $poster_raw, FS_CHMOD_FILE ) ) {
-				$poster_rel_path = '';
+			if ( ! empty( $params['target_rel_path'] ) ) {
+				$req_target_rel = ltrim( str_replace( '\\', '/', (string) $params['target_rel_path'] ), '/' );
+				if ( $req_target_rel !== $expected_target_rel ) {
+					return new WP_Error( 'svopt_invalid_target_path', __( 'Target video path does not match expected upload location.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
 			}
-		}
 
-		if ( is_dir( $stage_dir ) ) {
-			$fs->rmdir( $stage_dir, true );
+			$target_rel_path = $expected_target_rel;
+			$target_abs_path = svopt_resolve_upload_path( $target_rel_path, true );
+			if ( '' === $target_abs_path ) {
+				return new WP_Error( 'svopt_source_missing', __( 'Expected local video file not found in uploads directory.', 'sidecar-video-optimizer' ), array( 'status' => 404 ) );
+			}
+
+			if ( 'transcoded' === $status ) {
+				$video_sha256 = strtolower( trim( (string) ( $params['video_sha256'] ?? '' ) ) );
+				if ( ! preg_match( '/^[a-f0-9]{64}$/', $video_sha256 ) ) {
+					return new WP_Error( 'svopt_invalid_video_manifest', __( 'Invalid video SHA-256 digest.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				$actual_sha256 = strtolower( (string) hash_file( 'sha256', $target_abs_path ) );
+				if ( '' === $actual_sha256 || ! hash_equals( $video_sha256, $actual_sha256 ) ) {
+					return new WP_Error( 'svopt_video_hash_mismatch', __( 'Local video file SHA-256 mismatch.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				$mp4_info = SVOPT_Upload_Handler::inspect_mp4_metadata( $target_abs_path );
+				if ( empty( $mp4_info['valid_mp4'] ) ) {
+					return new WP_Error( 'svopt_invalid_mp4', __( 'Local transcoded video is not a valid MP4 container.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+			}
+
+			if ( ! $has_existing_poster && ! empty( $params['poster_rel_path'] ) ) {
+				$target_info         = pathinfo( $target_rel_path );
+				$expected_poster_rel = ( '' !== $source_dir_rel ? ( $source_dir_rel . '/' ) : '' )
+					. ( isset( $target_info['filename'] ) ? $target_info['filename'] : 'video' ) . '-poster.jpg';
+				$req_poster_rel      = ltrim( str_replace( '\\', '/', (string) $params['poster_rel_path'] ), '/' );
+
+				if ( $req_poster_rel !== $expected_poster_rel ) {
+					return new WP_Error( 'svopt_invalid_poster_path', __( 'Poster path does not match expected upload location.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				$poster_abs_path = svopt_resolve_upload_path( $expected_poster_rel, true );
+				if ( '' === $poster_abs_path ) {
+					return new WP_Error( 'svopt_poster_missing', __( 'Local poster file not found in uploads directory.', 'sidecar-video-optimizer' ), array( 'status' => 404 ) );
+				}
+
+				if ( ! $this->is_valid_jpeg_file( $poster_abs_path ) ) {
+					return new WP_Error( 'svopt_invalid_poster_image', __( 'Local poster file is not a valid JPEG image.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				$poster_rel_path = $expected_poster_rel;
+			}
+		} else {
+			$fs = svopt_get_filesystem();
+			if ( ! $fs ) {
+				return new WP_Error( 'svopt_fs_unavailable', __( 'WordPress filesystem unavailable.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
+			}
+
+			$stage_dir = $this->get_stage_dir_path( $job );
+
+			if ( 'transcoded' === $status ) {
+				$source_info    = pathinfo( $source_rel_path );
+				$desired_mp4    = ( isset( $source_info['filename'] ) ? $source_info['filename'] : 'video' ) . '.mp4';
+				$source_ext     = isset( $source_info['extension'] ) ? strtolower( $source_info['extension'] ) : '';
+				$target_dir_abs = '' !== $source_dir_rel ? $paths['basedir'] . '/' . $source_dir_rel : $paths['basedir'];
+
+				if ( 'mp4' === $source_ext ) {
+					$target_rel_path = $source_rel_path;
+				} else {
+					$unique_mp4      = wp_unique_filename( $target_dir_abs, $desired_mp4 );
+					$target_rel_path = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $unique_mp4 ) : $unique_mp4;
+				}
+			} else {
+				$target_rel_path = $source_rel_path;
+			}
+
+			$target_abs_path = svopt_resolve_upload_path( $target_rel_path, false );
+			if ( '' === $target_abs_path ) {
+				return new WP_Error( 'svopt_invalid_target_path', __( 'Invalid target video path.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+			}
+
+			if ( 'transcoded' === $status ) {
+				$chunk_total  = isset( $params['chunk_total'] ) ? (int) $params['chunk_total'] : 0;
+				$video_sha256 = strtolower( trim( (string) ( $params['video_sha256'] ?? '' ) ) );
+
+				if ( $chunk_total < 1 || $chunk_total > self::MAX_CHUNK_COUNT || ! preg_match( '/^[a-f0-9]{64}$/', $video_sha256 ) ) {
+					return new WP_Error( 'svopt_invalid_video_manifest', __( 'Invalid video chunk total or SHA-256.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				$assembled = $this->assemble_and_verify_chunks( $stage_dir, $job, $chunk_total, $video_sha256 );
+				if ( is_wp_error( $assembled ) ) {
+					return $assembled;
+				}
+
+				$mp4_info = SVOPT_Upload_Handler::inspect_mp4_metadata( $assembled );
+				if ( empty( $mp4_info['valid_mp4'] ) ) {
+					wp_delete_file( $assembled );
+					return new WP_Error( 'svopt_invalid_mp4', __( 'Assembled video is not a valid MP4 container.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				wp_mkdir_p( dirname( $target_abs_path ) );
+				if ( ! $fs->move( $assembled, $target_abs_path, true ) ) {
+					wp_delete_file( $assembled );
+					return new WP_Error( 'svopt_move_failed', __( 'Failed placing assembled video file.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
+				}
+			} elseif ( ! file_exists( $target_abs_path ) ) {
+				return new WP_Error( 'svopt_source_missing', __( 'Fast-path source file no longer exists.', 'sidecar-video-optimizer' ), array( 'status' => 404 ) );
+			}
+
+			if ( ! $has_existing_poster && ! empty( $params['poster_base64'] ) ) {
+				$poster_raw = base64_decode( (string) $params['poster_base64'], true );
+				$poster_sha = strtolower( trim( (string) ( $params['poster_sha256'] ?? '' ) ) );
+
+				if ( false === $poster_raw || strlen( $poster_raw ) > self::DEFAULT_MAX_CHUNK_BYTES ) {
+					return new WP_Error( 'svopt_invalid_poster', __( 'Invalid poster image payload.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+				if ( '' !== $poster_sha && ! hash_equals( hash( 'sha256', $poster_raw ), $poster_sha ) ) {
+					return new WP_Error( 'svopt_poster_hash_mismatch', __( 'Poster SHA-256 mismatch.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+				$is_valid_jpeg = ( strlen( $poster_raw ) >= 3 && "\xFF\xD8\xFF" === substr( $poster_raw, 0, 3 ) );
+				if ( $is_valid_jpeg && function_exists( 'getimagesizefromstring' ) ) {
+					$img_info      = getimagesizefromstring( $poster_raw );
+					$is_valid_jpeg = ( is_array( $img_info ) && isset( $img_info[2] ) && IMAGETYPE_JPEG === (int) $img_info[2] && (int) $img_info[0] > 0 && (int) $img_info[1] > 0 );
+				}
+				if ( ! $is_valid_jpeg ) {
+					return new WP_Error( 'svopt_invalid_poster_image', __( 'Poster payload is not a valid JPEG image.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
+				}
+
+				$target_info     = pathinfo( $target_rel_path );
+				$poster_filename = ( isset( $target_info['filename'] ) ? $target_info['filename'] : 'video' ) . '-poster.jpg';
+				$poster_rel_path = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $poster_filename ) : $poster_filename;
+				$poster_abs_path = svopt_resolve_upload_path( $poster_rel_path, false );
+
+				if ( '' === $poster_abs_path || ! $fs->put_contents( $poster_abs_path, $poster_raw, FS_CHMOD_FILE ) ) {
+					$poster_rel_path = '';
+				}
+			}
+
+			if ( '' !== $stage_dir && is_dir( $stage_dir ) ) {
+				$fs->rmdir( $stage_dir, true );
+			}
 		}
 
 		clearstatcache( true, $target_abs_path );
@@ -1052,15 +1175,17 @@ class SVOPT_Remote_API {
 			);
 		}
 
-		$params = $request->get_json_params();
-		$params = is_array( $params ) ? $params : array();
-		$error  = isset( $params['error'] ) ? sanitize_text_field( (string) $params['error'] ) : __( 'Remote transcode failed.', 'sidecar-video-optimizer' );
+		$params   = $request->get_json_params();
+		$params   = is_array( $params ) ? $params : array();
+		$error    = isset( $params['error'] ) ? sanitize_text_field( (string) $params['error'] ) : __( 'Worker transcode failed.', 'sidecar-video-optimizer' );
+		$settings = svopt_get_settings();
 
-		$paths     = svopt_get_upload_paths();
-		$stage_dir = $paths['remote_tmp_dir'] . '/job-' . $job_id;
-		$fs        = svopt_get_filesystem();
-		if ( $fs && is_dir( $stage_dir ) ) {
-			$fs->rmdir( $stage_dir, true );
+		if ( 'remote' === ( $settings['mode'] ?? 'local' ) ) {
+			$stage_dir = $this->get_stage_dir_path( $job );
+			$fs        = svopt_get_filesystem();
+			if ( $fs && '' !== $stage_dir && is_dir( $stage_dir ) ) {
+				$fs->rmdir( $stage_dir, true );
+			}
 		}
 
 		$this->job_queue->fail_job( $job_id, $worker_id, $error );
@@ -1078,46 +1203,157 @@ class SVOPT_Remote_API {
 	}
 
 	/**
-	 * Ensure the staging directory for remote chunks exists with directory browsing blocked.
+	 * Verify that an existing local file is a valid JPEG image via magic bytes and image header check.
 	 *
-	 * @param WP_Filesystem_Base $fs     Filesystem instance.
-	 * @param int                $job_id Job ID.
-	 * @return string Staging directory path or empty string on failure.
+	 * @param string $file_path Absolute path to local poster file.
+	 * @return bool
 	 */
-	private function ensure_stage_dir( WP_Filesystem_Base $fs, $job_id ) {
-		svopt_ensure_state_dir();
-		$paths    = svopt_get_upload_paths();
-		$base_tmp = $paths['remote_tmp_dir'];
-		$job_dir  = $base_tmp . '/job-' . (int) $job_id;
+	private function is_valid_jpeg_file( $file_path ) {
+		if ( '' === $file_path || ! is_readable( $file_path ) ) {
+			return false;
+		}
 
-		if ( ! wp_mkdir_p( $job_dir ) ) {
+		// Bounded 3-byte magic check avoids loading large files into memory if an unexpected file is present.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$handle = fopen( $file_path, 'rb' );
+		if ( ! $handle ) {
+			return false;
+		}
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
+		$magic = fread( $handle, 3 );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $handle );
+
+		if ( "\xFF\xD8\xFF" !== $magic ) {
+			return false;
+		}
+
+		if ( function_exists( 'getimagesize' ) ) {
+			$img_info = getimagesize( $file_path );
+			return is_array( $img_info )
+				&& isset( $img_info[2] )
+				&& IMAGETYPE_JPEG === (int) $img_info[2]
+				&& (int) $img_info[0] > 0
+				&& (int) $img_info[1] > 0;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Return the site-internal 256-bit key used solely to derive unguessable staging directory and chunk names.
+	 *
+	 * @return string
+	 */
+	private function get_staging_key() {
+		$key = get_option( self::STAGING_KEY_OPTION, '' );
+		if ( is_string( $key ) && '' !== trim( $key ) ) {
+			return trim( $key );
+		}
+
+		try {
+			$key = bin2hex( random_bytes( 32 ) );
+		} catch ( Exception $e ) {
+			$key = hash( 'sha256', wp_generate_password( 64, true, true ) . '|' . uniqid( '', true ) . '|' . microtime( true ) );
+		}
+
+		update_option( self::STAGING_KEY_OPTION, $key, false );
+		return $key;
+	}
+
+	/**
+	 * Compute an unguessable 128-bit per-job staging directory path under uploads/sidecar-video-optimizer/staging.
+	 *
+	 * @param array<string, mixed> $job Claimed job row.
+	 * @return string
+	 */
+	private function get_stage_dir_path( array $job ) {
+		$paths = svopt_get_upload_paths();
+		if ( empty( $paths['remote_tmp_dir'] ) ) {
 			return '';
 		}
 
-		$htaccess = $base_tmp . '/.htaccess';
-		if ( ! file_exists( $htaccess ) ) {
-			$htaccess_rules = "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n";
-			$fs->put_contents( $htaccess, $htaccess_rules, FS_CHMOD_FILE );
+		$context = 'stage-dir|'
+			. (int) ( $job['id'] ?? 0 ) . '|'
+			. (string) ( $job['worker_id'] ?? '' ) . '|'
+			. (int) ( $job['attempts'] ?? 0 );
+		$token   = substr( hash_hmac( 'sha256', $context, $this->get_staging_key() ), 0, 32 );
+
+		return $paths['remote_tmp_dir'] . '/job-' . $token;
+	}
+
+	/**
+	 * Compute an unguessable temporary chunk file path inside the job's staging directory.
+	 *
+	 * @param string               $stage_dir   Staging directory path.
+	 * @param array<string, mixed> $job         Claimed job row.
+	 * @param int                  $chunk_index Zero-based chunk index.
+	 * @return string
+	 */
+	private function get_chunk_file_path( $stage_dir, array $job, $chunk_index ) {
+		$context = 'chunk|'
+			. (int) ( $job['id'] ?? 0 ) . '|'
+			. (int) ( $job['attempts'] ?? 0 ) . '|'
+			. (int) $chunk_index;
+		$token   = substr( hash_hmac( 'sha256', $context, $this->get_staging_key() ), 0, 24 );
+
+		return $stage_dir . '/c-' . $token . '.tmp';
+	}
+
+	/**
+	 * Ensure the unguessable staging directory for remote chunks exists with direct access blocked.
+	 *
+	 * @param WP_Filesystem_Base   $fs  Filesystem instance.
+	 * @param array<string, mixed> $job Claimed job row.
+	 * @return string Staging directory path or empty string on failure.
+	 */
+	private function ensure_stage_dir( WP_Filesystem_Base $fs, array $job ) {
+		if ( ! svopt_ensure_staging_dir() ) {
+			return '';
 		}
 
-		$index_php = $base_tmp . '/index.php';
-		if ( ! file_exists( $index_php ) ) {
-			$fs->put_contents( $index_php, "<?php\n// Silence is golden.\n", FS_CHMOD_FILE );
+		$paths    = svopt_get_upload_paths();
+		$base_tmp = $paths['remote_tmp_dir'];
+		$job_dir  = $this->get_stage_dir_path( $job );
+
+		if ( '' === $base_tmp || '' === $job_dir || ! wp_mkdir_p( $job_dir ) ) {
+			return '';
+		}
+
+		$htaccess_rules = "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n";
+		$index_content  = "<?php\n// Silence is golden.\n";
+
+		foreach ( array( $base_tmp, $job_dir ) as $protected_dir ) {
+			$htaccess = $protected_dir . '/.htaccess';
+			if ( ! file_exists( $htaccess ) ) {
+				$fs->put_contents( $htaccess, $htaccess_rules, FS_CHMOD_FILE );
+			}
+
+			$index_php = $protected_dir . '/index.php';
+			if ( ! file_exists( $index_php ) ) {
+				$fs->put_contents( $index_php, $index_content, FS_CHMOD_FILE );
+			}
 		}
 
 		return $job_dir;
 	}
 
 	/**
-	 * Concatenate uploaded binary chunks sequentially and verify full-file SHA-256.
+	 * Concatenate uploaded binary chunks sequentially into an unguessable temp file and verify full-file SHA-256.
 	 *
-	 * @param string $stage_dir    Staging directory holding chunk-*.bin files.
-	 * @param int    $chunk_total  Expected number of chunks.
-	 * @param string $video_sha256 Expected lowercase hex SHA-256 digest.
+	 * @param string               $stage_dir    Staging directory holding temporary chunk files.
+	 * @param array<string, mixed> $job          Claimed job row.
+	 * @param int                  $chunk_total  Expected number of chunks.
+	 * @param string               $video_sha256 Expected lowercase hex SHA-256 digest.
 	 * @return string|WP_Error Assembled file path or WP_Error.
 	 */
-	private function assemble_and_verify_chunks( $stage_dir, $chunk_total, $video_sha256 ) {
-		$assembled = $stage_dir . '/assembled.mp4';
+	private function assemble_and_verify_chunks( $stage_dir, array $job, $chunk_total, $video_sha256 ) {
+		try {
+			$assembled_token = bin2hex( random_bytes( 16 ) );
+		} catch ( Exception $e ) {
+			$assembled_token = substr( hash( 'sha256', wp_generate_password( 32, true, true ) . '|' . uniqid( '', true ) ), 0, 32 );
+		}
+		$assembled = $stage_dir . '/a-' . $assembled_token . '.tmp';
 
 		// Streaming binary chunks sequentially avoids loading multi-hundred-MB videos into PHP memory.
 		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
@@ -1127,7 +1363,7 @@ class SVOPT_Remote_API {
 		}
 
 		for ( $i = 0; $i < $chunk_total; $i++ ) {
-			$chunk_path = $stage_dir . '/chunk-' . sprintf( '%06d', $i ) . '.bin';
+			$chunk_path = $this->get_chunk_file_path( $stage_dir, $job, $i );
 			if ( ! file_exists( $chunk_path ) ) {
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 				fclose( $out );
@@ -1159,7 +1395,15 @@ class SVOPT_Remote_API {
 					break;
 				}
 				// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fwrite
-				fwrite( $out, $buf );
+				$written = fwrite( $out, $buf );
+				if ( false === $written || strlen( $buf ) !== $written ) {
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+					fclose( $in );
+					// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+					fclose( $out );
+					wp_delete_file( $assembled );
+					return new WP_Error( 'svopt_assemble_write_failed', __( 'Failed writing assembled video file.', 'sidecar-video-optimizer' ), array( 'status' => 500 ) );
+				}
 			}
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
 			fclose( $in );

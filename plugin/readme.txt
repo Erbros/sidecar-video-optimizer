@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.2.0
+Stable tag: 3.0.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -20,7 +20,7 @@ WordPress and PHP cannot transcode video on their own. **To optimize videos, thi
 
 You can run the Docker container in either of two ways:
 
-1. **Local Sidecar (Same Server):** Run the container alongside WordPress sharing the `wp-content/uploads` folder. Files stay on disk with zero network transfer.
+1. **Local Sidecar (Same Server):** Run the container alongside WordPress sharing the `wp-content/uploads` folder. The container coordinates jobs over the authenticated WordPress REST API and reads/writes videos directly on disk with zero HTTP video transfer and zero state files in uploads.
 2. **Remote Worker (Separate Server / Shared Hosting):** Run the Docker container on a separate VPS, home server, or NAS while WordPress lives anywhere else. The container connects outward to your WordPress site over HTTPS—no open ports needed on your Docker host.
 
 If the container is offline, WordPress uploads still work normally and videos wait safely in the queue until the container reconnects.
@@ -49,9 +49,9 @@ The companion Docker container source code and setup templates are available at 
 Choose the mode matching your hosting setup:
 
 * **Local Sidecar (WordPress + Docker on the same server):**
-  Deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
+  Copy the `WP_URL`, one-time `WP_SECRET`, and Compose snippet from **Settings → Sidecar Video Optimizer**, and deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with `MODE=local` and your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
 * **Remote Worker (WordPress and Docker on different servers / shared hosting):**
-  Switch **Deployment Mode** to **Remote Worker** on the plugin settings page, then copy the generated `docker-compose` snippet (with your `WP_URL` and `WP_SECRET`) to your Docker host and start the container.
+  Switch **Deployment Mode** to **Remote Worker** on the plugin settings page, then copy the generated `docker-compose` snippet (`MODE=remote` with your `WP_URL` and `WP_SECRET`) to your Docker host and start the container.
 
 Once running, the status banner on **Settings → Sidecar Video Optimizer** will change to **Online**.
 
@@ -67,9 +67,15 @@ Once running, the status banner on **Settings → Sidecar Video Optimizer** will
 No. All video processing happens exclusively on hardware you control—either on the same host (Local Sidecar) or on your own remote Docker server (Remote Worker).
 
 = What happens if the Docker container is stopped or offline? =
-Video uploads continue normally without errors. Newly uploaded videos are marked as `pending` (and queued in WordPress in Remote Mode) and will automatically be processed once the container comes back online.
+Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 3.0.0 =
+* Unified Local Sidecar (`MODE=local`) and Remote Worker (`MODE=remote`) on the same authenticated REST API, database job queue, and Docker worker while keeping direct `/uploads` disk I/O (zero HTTP video transfer) in Local Mode.
+* Eliminated the `.svopt/` state directory completely: Local Mode writes zero internal files to `wp-content/uploads/`, and Remote Mode stages temporary upload chunks strictly under `uploads/sidecar-video-optimizer/staging/` with unguessable per-job directories (`job-<32_hex>`), opaque `.tmp` filenames, and `.htaccess`/`index.php` deny guards.
+* Hardened authentication and reliability: removed the `wp_salt('auth')` fallback when generating worker secrets, made replay-nonce reservation atomic via a dedicated database primary key table (`wp_svopt_nonces`), verified custom table creation before saving the schema version, switched WP-Cron housekeeping to `hourly`, and added live worker mode-mismatch detection.
+* Resolved PHP 8.5 dynamic-property deprecations on `$wpdb`.
 
 = 2.2.0 =
 * Added per-video **Optimize** (with first-click inline confirmation), **Retry**, and clickable **Optimized / Already Optimal -> Force Re-check** controls in both Settings activity and the Media Library column (administrators only).
@@ -99,6 +105,9 @@ Video uploads continue normally without errors. Newly uploaded videos are marked
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.0.0 =
+Local Sidecar now uses the same authenticated REST queue as Remote Mode (no .svopt files in uploads). Update both the plugin and container together and add WP_URL and WP_SECRET from Settings to your local Docker Compose config.
 
 = 2.2.0 =
 Adds per-video Optimize, Retry, and Force Re-check controls in Settings and the Media Library (admins only), a Clear Optimization History action, and automatic re-evaluation when resolution or bitrate limits are lowered.

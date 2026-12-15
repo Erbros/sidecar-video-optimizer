@@ -11,36 +11,68 @@ if ( ! defined( 'ABSPATH' ) ) {
 
 class SVOPT_Job_Queue {
 
-	const DB_VERSION        = '1';
+	const DB_VERSION        = '2';
 	const DB_VERSION_OPTION = 'svopt_db_version';
 	const DEFAULT_LEASE_SEC = 300;
 	const MAX_ATTEMPTS      = 3;
 
 	/**
-	 * Return the prefixed svopt_jobs table name and register it on $wpdb.
+	 * Return the prefixed svopt_jobs table name.
 	 *
 	 * @return string
 	 */
 	public function get_table_name() {
 		global $wpdb;
 
-		$table            = $wpdb->prefix . 'svopt_jobs';
-		$wpdb->svopt_jobs = $table;
+		return $wpdb->prefix . 'svopt_jobs';
+	}
 
-		return $table;
+	/**
+	 * Return the prefixed svopt_nonces table name.
+	 *
+	 * @return string
+	 */
+	public function get_nonce_table_name() {
+		global $wpdb;
+
+		return $wpdb->prefix . 'svopt_nonces';
+	}
+
+	/**
+	 * Check whether a custom database table currently exists.
+	 *
+	 * @param string $table_name Fully prefixed table name.
+	 * @return bool
+	 */
+	private function table_exists( $table_name ) {
+		global $wpdb;
+
+		// Verify custom table creation after dbDelta() before recording schema version.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$found = $wpdb->get_var(
+			$wpdb->prepare( 'SHOW TABLES LIKE %s', $wpdb->esc_like( $table_name ) )
+		);
+
+		return $found === $table_name;
 	}
 
 	/**
 	 * Create or upgrade the job queue table when DB_VERSION changes.
+	 *
+	 * Only persists DB_VERSION_OPTION after verifying the table actually exists so failed
+	 * installations retry cleanly instead of leaving the queue permanently broken.
+	 *
+	 * @return bool True when the required schema is confirmed installed.
 	 */
 	public function maybe_install_table() {
 		if ( get_option( self::DB_VERSION_OPTION ) === self::DB_VERSION ) {
-			return;
+			return true;
 		}
 
 		global $wpdb;
 
 		$table           = $this->get_table_name();
+		$nonce_table     = $this->get_nonce_table_name();
 		$charset_collate = $wpdb->get_charset_collate();
 
 		$sql = "CREATE TABLE {$table} (
@@ -60,12 +92,26 @@ class SVOPT_Job_Queue {
 			KEY attachment_status (attachment_id, status)
 		) {$charset_collate};";
 
+		$nonce_sql = "CREATE TABLE {$nonce_table} (
+			nonce_hash char(64) NOT NULL,
+			expires_at bigint(20) unsigned NOT NULL,
+			PRIMARY KEY  (nonce_hash),
+			KEY expires_at (expires_at)
+		) {$charset_collate};";
+
 		if ( ! function_exists( 'dbDelta' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/upgrade.php';
 		}
 
 		dbDelta( $sql );
+		dbDelta( $nonce_sql );
+
+		if ( ! $this->table_exists( $table ) || ! $this->table_exists( $nonce_table ) ) {
+			return false;
+		}
+
 		update_option( self::DB_VERSION_OPTION, self::DB_VERSION );
+		return true;
 	}
 
 	/**
@@ -79,7 +125,9 @@ class SVOPT_Job_Queue {
 	public function enqueue_attachment( $attachment_id, $rel_path = '', $force = false ) {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 
 		$attachment_id = (int) $attachment_id;
 		if ( $attachment_id <= 0 ) {
@@ -193,7 +241,9 @@ class SVOPT_Job_Queue {
 	public function enqueue_unprocessed_videos() {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 
 		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
 
@@ -255,7 +305,9 @@ class SVOPT_Job_Queue {
 	public function get_pending_count() {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 
 		$table     = $this->get_table_name();
 		$now_mysql = gmdate( 'Y-m-d H:i:s' );
@@ -281,7 +333,9 @@ class SVOPT_Job_Queue {
 	public function get_failed_count() {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 		$table = $this->get_table_name();
 
 		// Count permanently failed jobs directly from the DB queue.
@@ -297,7 +351,9 @@ class SVOPT_Job_Queue {
 	public function retry_failed_jobs() {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 		$table = $this->get_table_name();
 
 		// Fetch all failed job rows so corresponding attachment meta can be reset atomically alongside the queue update.
@@ -352,7 +408,9 @@ class SVOPT_Job_Queue {
 	public function prune_old_completed_jobs( $days = 30 ) {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 		$table  = $this->get_table_name();
 		$cutoff = gmdate( 'Y-m-d H:i:s', time() - ( max( 1, (int) $days ) * DAY_IN_SECONDS ) );
 
@@ -381,7 +439,9 @@ class SVOPT_Job_Queue {
 	public function claim_next_job( $worker_id, $lease_sec = self::DEFAULT_LEASE_SEC ) {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return null;
+		}
 
 		$table     = $this->get_table_name();
 		$worker_id = sanitize_text_field( (string) $worker_id );
@@ -612,7 +672,7 @@ class SVOPT_Job_Queue {
 		global $wpdb;
 
 		$attachment_id = (int) $attachment_id;
-		if ( $attachment_id <= 0 ) {
+		if ( $attachment_id <= 0 || ! $this->maybe_install_table() ) {
 			return;
 		}
 
@@ -634,7 +694,9 @@ class SVOPT_Job_Queue {
 	public function clear_history_jobs() {
 		global $wpdb;
 
-		$this->maybe_install_table();
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
 		$table     = $this->get_table_name();
 		$now_mysql = gmdate( 'Y-m-d H:i:s' );
 
@@ -653,6 +715,81 @@ class SVOPT_Job_Queue {
 
 		wp_cache_delete( 'summary', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
 		wp_cache_delete( 'unprocessed_paths', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
+
+		return false !== $deleted ? (int) $deleted : 0;
+	}
+
+	/**
+	 * Atomically reserve a worker request nonce to prevent concurrent replay races.
+	 *
+	 * Uses a PRIMARY KEY uniqueness constraint with INSERT IGNORE so at most one concurrent
+	 * copy of a captured signed request can succeed.
+	 *
+	 * @param string $nonce   Raw request nonce string.
+	 * @param int    $ttl_sec Retention window in seconds.
+	 * @return bool|WP_Error True if reserved for the first time, false if already used, WP_Error on DB failure.
+	 */
+	public function reserve_nonce( $nonce, $ttl_sec = 600 ) {
+		global $wpdb;
+
+		if ( ! $this->maybe_install_table() ) {
+			return new WP_Error(
+				'svopt_nonce_store_unavailable',
+				__( 'Nonce storage table is unavailable.', 'sidecar-video-optimizer' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		$nonce_table = $this->get_nonce_table_name();
+		$nonce_hash  = hash( 'sha256', (string) $nonce );
+		$expires_at  = time() + max( 60, (int) $ttl_sec );
+
+		// Atomic single-statement insert relying on PRIMARY KEY (nonce_hash) uniqueness.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$inserted = $wpdb->query(
+			$wpdb->prepare(
+				'INSERT IGNORE INTO %i (nonce_hash, expires_at) VALUES (%s, %d)',
+				$nonce_table,
+				$nonce_hash,
+				$expires_at
+			)
+		);
+
+		if ( false === $inserted ) {
+			return new WP_Error(
+				'svopt_nonce_store_error',
+				__( 'Unable to record request nonce.', 'sidecar-video-optimizer' ),
+				array( 'status' => 500 )
+			);
+		}
+
+		return 1 === (int) $inserted;
+	}
+
+	/**
+	 * Delete expired request nonces from the nonce replay table.
+	 *
+	 * @return int Number of deleted rows.
+	 */
+	public function prune_expired_nonces() {
+		global $wpdb;
+
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
+
+		$nonce_table = $this->get_nonce_table_name();
+		$now         = time();
+
+		// Remove expired replay-protection nonces during periodic housekeeping.
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				'DELETE FROM %i WHERE expires_at < %d',
+				$nonce_table,
+				$now
+			)
+		);
 
 		return false !== $deleted ? (int) $deleted : 0;
 	}

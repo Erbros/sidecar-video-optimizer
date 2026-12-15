@@ -67,8 +67,6 @@ class SVOPT_CLI_Commands {
 	 * @param array<string, string> $assoc_args Associative args.
 	 */
 	public function status( $args, $assoc_args ) {
-		$this->meta_sync->maybe_flush_queue_now();
-
 		$settings = svopt_get_settings();
 		$sidecar  = $this->meta_sync->get_sidecar_status();
 		$stats    = $this->meta_sync->get_library_stats();
@@ -135,12 +133,12 @@ class SVOPT_CLI_Commands {
 	}
 
 	/**
-	 * Queue unprocessed videos (Remote Mode) or write the sidecar scan trigger (Local Mode).
+	 * Queue all unprocessed videos in the WordPress job queue for processing by the Docker worker.
 	 *
 	 * ## OPTIONS
 	 *
 	 * [--requeue-failed]
-	 * : Reset failed jobs or stuck retry counters before triggering the scan.
+	 * : Reset failed jobs back to pending before queueing unprocessed videos.
 	 *
 	 * ## EXAMPLES
 	 *
@@ -151,45 +149,21 @@ class SVOPT_CLI_Commands {
 	 * @param array<string, mixed>  $assoc_args Associative args.
 	 */
 	public function scan( $args, $assoc_args ) {
-		$settings       = svopt_get_settings();
-		$is_remote      = ( 'remote' === ( $settings['mode'] ?? 'local' ) );
 		$requeue_failed = isset( $assoc_args['requeue-failed'] );
 
-		if ( $is_remote ) {
-			if ( $requeue_failed ) {
-				$retried = $this->job_queue->retry_failed_jobs();
-				if ( $retried > 0 ) {
-					WP_CLI::log( sprintf( 'Reset %d failed job(s) back to pending.', $retried ) );
-				}
-			}
-
-			$queued = $this->job_queue->enqueue_unprocessed_videos();
-			WP_CLI::success( sprintf( 'Queued %d unprocessed video(s) for remote worker.', (int) $queued ) );
-			return;
-		}
-
 		if ( $requeue_failed ) {
-			$reset = $this->meta_sync->reset_local_retry_counters();
-			if ( $reset > 0 ) {
-				WP_CLI::log( sprintf( 'Cleared retry counters on %d attachment(s).', $reset ) );
+			$retried = $this->job_queue->retry_failed_jobs();
+			if ( $retried > 0 ) {
+				WP_CLI::log( sprintf( 'Reset %d failed job(s) back to pending.', $retried ) );
 			}
 		}
 
-		$scan = $this->meta_sync->trigger_local_scan();
-		if ( empty( $scan['ok'] ) ) {
-			WP_CLI::error( 'Failed to write .svopt/scan in uploads directory.' );
-		}
-
-		WP_CLI::success(
-			sprintf(
-				'Local scan requested (%d unprocessed video path(s) targeted).',
-				(int) ( $scan['count'] ?? 0 )
-			)
-		);
+		$queued = $this->job_queue->enqueue_unprocessed_videos();
+		WP_CLI::success( sprintf( 'Queued %d unprocessed video(s) for the Docker worker.', (int) $queued ) );
 	}
 
 	/**
-	 * Process the completed sidecar metadata queue (Local Mode) or run queue housekeeping (Remote Mode).
+	 * Run queue housekeeping: prune expired nonces, old completed jobs, and stale remote staging directories.
 	 *
 	 * ## EXAMPLES
 	 *
@@ -199,38 +173,26 @@ class SVOPT_CLI_Commands {
 	 * @param array<string, string> $assoc_args Associative args.
 	 */
 	public function sync( $args, $assoc_args ) {
-		$settings = svopt_get_settings();
-		if ( 'remote' === ( $settings['mode'] ?? 'local' ) ) {
-			$cleaned = $this->meta_sync->cleanup_stale_remote_tmp_dirs( 7200 );
-			$pruned  = $this->job_queue->prune_old_completed_jobs( 30 );
-			$pending = $this->job_queue->get_pending_count();
-			$failed  = $this->job_queue->get_failed_count();
+		$cleaned = $this->meta_sync->cleanup_stale_remote_tmp_dirs( 7200 );
+		$pruned  = $this->job_queue->prune_old_completed_jobs( 30 );
+		$nonces  = $this->job_queue->prune_expired_nonces();
+		$pending = $this->job_queue->get_pending_count();
+		$failed  = $this->job_queue->get_failed_count();
 
-			WP_CLI::success(
-				sprintf(
-					'Remote housekeeping complete. Cleaned %d temp dir(s), pruned %d old completed job(s). Pending: %d, Failed: %d.',
-					$cleaned,
-					$pruned,
-					$pending,
-					$failed
-				)
-			);
-			return;
-		}
-
-		$summary = $this->meta_sync->process_queue();
 		WP_CLI::success(
 			sprintf(
-				'Queue sync finished. Processed: %d, Retried: %d, Dropped: %d.',
-				(int) ( $summary['processed'] ?? 0 ),
-				(int) ( $summary['retried'] ?? 0 ),
-				(int) ( $summary['dropped'] ?? 0 )
+				'Housekeeping complete. Cleaned %d staging dir(s), pruned %d old job(s) and %d expired nonce(s). Pending: %d, Failed: %d.',
+				$cleaned,
+				$pruned,
+				$nonces,
+				$pending,
+				$failed
 			)
 		);
 	}
 
 	/**
-	 * Requeue permanently failed jobs (Remote Mode) or stuck pending attachments (Local Mode).
+	 * Requeue permanently failed jobs back to pending.
 	 *
 	 * ## EXAMPLES
 	 *
@@ -241,20 +203,7 @@ class SVOPT_CLI_Commands {
 	 * @param array<string, string> $assoc_args Associative args.
 	 */
 	public function retry_failed( $args, $assoc_args ) {
-		$settings = svopt_get_settings();
-		if ( 'remote' === ( $settings['mode'] ?? 'local' ) ) {
-			$retried = $this->job_queue->retry_failed_jobs();
-			WP_CLI::success( sprintf( 'Requeued %d failed remote job(s).', (int) $retried ) );
-			return;
-		}
-
-		$reset = $this->meta_sync->reset_local_retry_counters();
-		$scan  = $this->meta_sync->trigger_local_scan();
-		if ( empty( $scan['ok'] ) ) {
-			WP_CLI::warning( sprintf( 'Cleared retry counters on %d attachment(s), but failed writing scan trigger file.', (int) $reset ) );
-			return;
-		}
-
-		WP_CLI::success( sprintf( 'Cleared retry counters on %d attachment(s) and triggered local scan.', (int) $reset ) );
+		$retried = $this->job_queue->retry_failed_jobs();
+		WP_CLI::success( sprintf( 'Requeued %d failed job(s).', (int) $retried ) );
 	}
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pull-based remote HTTPS worker for Sidecar Video Optimizer (stdlib only)."""
+"""Unified pull-based Local/Remote worker for Sidecar Video Optimizer (stdlib only)."""
 
 import base64
 import hashlib
@@ -24,13 +24,16 @@ import urllib.request
 
 REST_NAMESPACE = "/sidecar-video-optimizer/v1"
 DEFAULT_WORK_DIR = "/tmp/svopt-work"
+DEFAULT_UPLOADS_DIR = "/uploads"
 DEFAULT_WATCH_SCRIPT = "/usr/local/bin/watch-videos.sh"
 DEFAULT_POLL_INTERVAL = 15
 DEFAULT_POLL_IDLE_INTERVAL = 45
+LOCAL_POLL_INTERVAL = 3
+LOCAL_POLL_IDLE_INTERVAL = 5
 DEFAULT_JOB_HEARTBEAT_SEC = 30
 DEFAULT_CHUNK_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024 * 1024  # 10 GB hard safety ceiling
-USER_AGENT = "SidecarVideoOptimizerWorker/2.0"
+USER_AGENT = "SidecarVideoOptimizerWorker/3.0"
 
 STOP_EVENT = threading.Event()
 ACTIVE_CHILD = None
@@ -88,12 +91,38 @@ def get_max_download_bytes():
     return DEFAULT_MAX_DOWNLOAD_BYTES
 
 
+def resolve_worker_mode():
+    mode = os.environ.get("MODE", "local").strip().lower()
+    return "remote" if mode == "remote" else "local"
+
+
+def cleanup_orphaned_local_tmp_files(uploads_dir):
+    """Remove orphaned *.svopt.tmp / *.wpvo.tmp transcode temp files left behind by a prior crash."""
+    if not os.path.isdir(uploads_dir):
+        return 0
+    removed = 0
+    skip_dirs = {".svopt", ".svopt-remote-tmp", "sidecar-video-optimizer"}
+    suffixes = (".svopt.tmp", ".svopt.tmp.remux", ".svopt.tmp.jpg", ".wpvo.tmp")
+    for root, dirs, files in os.walk(uploads_dir):
+        dirs[:] = [d for d in dirs if d not in skip_dirs]
+        for fname in files:
+            if fname.endswith(suffixes):
+                try:
+                    os.remove(os.path.join(root, fname))
+                    removed += 1
+                except OSError:
+                    pass
+    if removed > 0:
+        log_msg("INFO", f"Cleaned up {removed} orphaned temporary transcode file(s) in {uploads_dir}")
+    return removed
+
+
 def log_msg(level, message):
-    """Emit a UTC timestamped log line compatible with local watch-videos.sh logs."""
+    """Emit a UTC timestamped log line."""
     if level == "DEBUG" and os.environ.get("LOG_LEVEL", "info").lower() != "debug":
         return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    print(f"[{ts}] [{level}] [remote-worker] {message}", flush=True)
+    print(f"[{ts}] [{level}] [worker] {message}", flush=True)
 
 
 def parse_bool(value, default=False):
@@ -513,10 +542,13 @@ def build_sanitized_child_env(overrides=None):
     return clean_env
 
 
-def transcode_with_watch_script(scratch_dir, input_path, site_settings, watch_script):
-    """Run watch-videos.sh --process-once inside an isolated per-job scratch directory."""
-    scratch_dir = os.path.realpath(scratch_dir)
-    state_dir = os.path.join(scratch_dir, ".svopt")
+def transcode_with_watch_script(uploads_root, input_path, site_settings, watch_script, state_dir=None):
+    """Run watch-videos.sh --process-once against uploads_root using an isolated state_dir."""
+    uploads_root = os.path.realpath(uploads_root)
+    if state_dir:
+        state_dir = os.path.realpath(state_dir)
+    else:
+        state_dir = os.path.join(uploads_root, ".svopt")
     os.makedirs(state_dir, exist_ok=True)
     config_file = os.path.join(state_dir, "config.json")
     queue_file = os.path.join(state_dir, "queue")
@@ -528,7 +560,7 @@ def transcode_with_watch_script(scratch_dir, input_path, site_settings, watch_sc
 
     env = build_sanitized_child_env(
         {
-            "UPLOADS_DIR": scratch_dir,
+            "UPLOADS_DIR": uploads_root,
             "STATE_DIR": state_dir,
             "CONFIG_FILE": config_file,
             "QUEUE_FILE": queue_file,
@@ -539,7 +571,7 @@ def transcode_with_watch_script(scratch_dir, input_path, site_settings, watch_sc
     )
 
     global ACTIVE_CHILD
-    proc = subprocess.Popen([watch_script, "--process-once", input_path], env=env)
+    proc = subprocess.Popen([watch_script, "--process-once", "--force-sync", input_path], env=env)
     with ACTIVE_CHILD_LOCK:
         ACTIVE_CHILD = proc
     try:
@@ -801,26 +833,79 @@ def extract_poster_via_range_proxy(site, job, worker_id, poster_abs, poster_perc
         server_thread.join(timeout=2)
 
 
-def process_single_job(site, job, worker_id, work_dir, watch_script):
-    """Download, transcode, chunk-upload, and complete one claimed job."""
+def extract_poster_local(input_abs, poster_abs, duration, poster_percent, timeout=45):
+    """Extract a JPG poster frame directly from a local video file and place it atomically."""
+    seek_sec = compute_poster_timestamp(duration, poster_percent)
+    os.makedirs(os.path.dirname(poster_abs), exist_ok=True)
+    tmp_poster = f"{poster_abs}.svopt.tmp.jpg"
+    env = build_sanitized_child_env()
+
+    try:
+        for ss in (seek_sec, "0"):
+            if os.path.exists(tmp_poster):
+                try:
+                    os.remove(tmp_poster)
+                except OSError:
+                    pass
+            cmd = [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file,pipe",
+                "-ss",
+                ss,
+                "-i",
+                input_abs,
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                tmp_poster,
+            ]
+            res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout, env=env, check=False)
+            if res.returncode == 0 and os.path.exists(tmp_poster) and os.path.getsize(tmp_poster) > 0:
+                os.replace(tmp_poster, poster_abs)
+                return True
+        return False
+    except Exception:
+        return False
+    finally:
+        if os.path.exists(tmp_poster):
+            try:
+                os.remove(tmp_poster)
+            except OSError:
+                pass
+
+
+def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode="remote", uploads_dir=DEFAULT_UPLOADS_DIR):
+    """Process one claimed job in either Local Mode (direct /uploads I/O) or Remote Mode (HTTP transfer)."""
     job_id = int(job["id"])
+    is_local = worker_mode == "local"
     site_tag = hashlib.sha256(site["url"].encode("utf-8")).hexdigest()[:8]
     scratch_dir = os.path.realpath(os.path.join(work_dir, f"job-{site_tag}-{job_id}"))
-    status_file = os.path.join(scratch_dir, ".svopt", "status.json")
+    state_dir = os.path.join(scratch_dir, "state")
+    status_file = os.path.join(state_dir, "status.json")
 
     shutil.rmtree(scratch_dir, ignore_errors=True)
-    os.makedirs(scratch_dir, exist_ok=True)
+    os.makedirs(state_dir, exist_ok=True)
 
     hb_stop = threading.Event()
     hb_thread = None
 
     try:
         rel_path = str(job["rel_path"]).lstrip("/")
-        local_input = safe_join_under(scratch_dir, rel_path)
+        uploads_root = os.path.realpath(uploads_dir) if is_local else scratch_dir
+        local_input = safe_join_under(uploads_root, rel_path)
         download_route = f"{REST_NAMESPACE}/worker/jobs/{job_id}/download"
         site_settings = job.get("settings") or {}
         already_optimized = bool(job.get("already_optimized"))
         generate_poster = bool(site_settings.get("generate_poster", True))
+
+        if is_local and not os.path.isfile(local_input):
+            raise RuntimeError(f"Local video file not found in mounted uploads directory: {rel_path}")
 
         if already_optimized:
             skip_reason = str(job.get("skip_reason") or "wp_optimized_tag")
@@ -831,15 +916,34 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
             )
             poster_b64 = ""
             poster_sha = ""
+            poster_rel = ""
             fast_shortcut_ok = False
 
             if not generate_poster:
                 poster_skip_note = "poster already exists" if bool(job.get("has_existing_poster")) else "posters disabled"
+                skip_action = "skipping transcode" if is_local else "skipping download & upload"
                 log_msg(
                     "INFO",
-                    f"[{site['name']}] Job #{job_id} {reason_label} ({poster_skip_note}); skipping download & upload for {rel_path}",
+                    f"[{site['name']}] Job #{job_id} {reason_label} ({poster_skip_note}); {skip_action} for {rel_path}",
                 )
                 fast_shortcut_ok = True
+            elif is_local:
+                base_no_ext = os.path.splitext(rel_path)[0]
+                poster_rel = f"{base_no_ext}-poster.jpg"
+                poster_abs = safe_join_under(uploads_root, poster_rel)
+                poster_pct = site_settings.get("poster_position_percent", 25)
+                if extract_poster_local(local_input, poster_abs, job.get("duration") or 0, poster_pct):
+                    log_msg(
+                        "INFO",
+                        f"[{site['name']}] Job #{job_id} {reason_label}; extracted poster locally at {poster_rel}",
+                    )
+                    fast_shortcut_ok = True
+                else:
+                    poster_rel = ""
+                    log_msg(
+                        "INFO",
+                        f"[{site['name']}] Local poster extraction failed for job #{job_id}; falling back to full local check",
+                    )
             else:
                 base_no_ext = os.path.splitext(rel_path)[0]
                 poster_abs = safe_join_under(scratch_dir, f"{base_no_ext}-poster.jpg")
@@ -864,6 +968,7 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
             if fast_shortcut_ok:
                 complete_payload = {
                     "worker_id": worker_id,
+                    "local_files": is_local,
                     "status": "fast_path",
                     "codec": "h264",
                     "source_codec": "h264",
@@ -872,10 +977,11 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
                     "duration": float(job.get("duration") or 0),
                     "original_size": int(job.get("filesize") or 0),
                     "target_rel_path": rel_path,
+                    "poster_rel_path": poster_rel if is_local else "",
                     "chunk_total": 0,
                     "video_sha256": "",
-                    "poster_base64": poster_b64,
-                    "poster_sha256": poster_sha,
+                    "poster_base64": "" if is_local else poster_b64,
+                    "poster_sha256": "" if is_local else poster_sha,
                 }
                 request_json(
                     site,
@@ -888,8 +994,11 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
                 log_msg("INFO", f"[{site['name']}] Completed job #{job_id}: {rel_path} (status=fast_path)")
                 return
 
-        log_msg("INFO", f"[{site['name']}] Downloading job #{job_id}: {rel_path} ({job.get('filesize', 0)} bytes)")
-        download_file(site, download_route, local_input, worker_id)
+        if is_local:
+            log_msg("INFO", f"[{site['name']}] Processing local job #{job_id}: {rel_path} ({job.get('filesize', 0)} bytes)")
+        else:
+            log_msg("INFO", f"[{site['name']}] Downloading job #{job_id}: {rel_path} ({job.get('filesize', 0)} bytes)")
+            download_file(site, download_route, local_input, worker_id)
 
         hb_thread = threading.Thread(
             target=run_job_heartbeat,
@@ -898,10 +1007,10 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
         )
         hb_thread.start()
 
-        result = transcode_with_watch_script(scratch_dir, local_input, site_settings, watch_script)
+        result = transcode_with_watch_script(uploads_root, local_input, site_settings, watch_script, state_dir=state_dir)
 
         out_rel_path = str(result["rel_path"]).lstrip("/")
-        out_abs_path = safe_join_under(scratch_dir, out_rel_path)
+        out_abs_path = safe_join_under(uploads_root, out_rel_path)
         status = str(result.get("status", "transcoded"))
 
         chunk_total = 0
@@ -910,39 +1019,49 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
         if status == "transcoded":
             if not os.path.exists(out_abs_path):
                 raise RuntimeError(f"Expected transcoded file missing: {out_rel_path}")
-            server_cap = int(job.get("max_chunk_bytes") or DEFAULT_CHUNK_BYTES)
-            chunk_size = max(65536, min(server_cap, DEFAULT_CHUNK_BYTES))
-
             total_size = os.path.getsize(out_abs_path)
-            chunk_total = max(1, int(math.ceil(total_size / float(chunk_size))))
             video_sha256 = sha256_file(out_abs_path)
 
-            log_msg(
-                "INFO",
-                f"[{site['name']}] Uploading job #{job_id}: {out_rel_path} ({total_size} bytes in {chunk_total} chunk(s), {result.get('source_codec', '')}->{result.get('codec', '')})",
-            )
-            with open(out_abs_path, "rb") as fh:
-                for idx in range(chunk_total):
-                    if STOP_EVENT.is_set():
-                        raise InterruptedError("Worker shutting down during upload.")
-                    chunk_data = fh.read(chunk_size)
-                    upload_chunk_with_retry(site, job_id, idx, chunk_total, chunk_data, worker_id)
+            if is_local:
+                log_msg(
+                    "INFO",
+                    f"[{site['name']}] Transcoded local job #{job_id}: {out_rel_path} ({total_size} bytes, {result.get('source_codec', '')}->{result.get('codec', '')})",
+                )
+            else:
+                server_cap = int(job.get("max_chunk_bytes") or DEFAULT_CHUNK_BYTES)
+                chunk_size = max(65536, min(server_cap, DEFAULT_CHUNK_BYTES))
+                chunk_total = max(1, int(math.ceil(total_size / float(chunk_size))))
+
+                log_msg(
+                    "INFO",
+                    f"[{site['name']}] Uploading job #{job_id}: {out_rel_path} ({total_size} bytes in {chunk_total} chunk(s), {result.get('source_codec', '')}->{result.get('codec', '')})",
+                )
+                with open(out_abs_path, "rb") as fh:
+                    for idx in range(chunk_total):
+                        if STOP_EVENT.is_set():
+                            raise InterruptedError("Worker shutting down during upload.")
+                        chunk_data = fh.read(chunk_size)
+                        upload_chunk_with_retry(site, job_id, idx, chunk_total, chunk_data, worker_id)
         else:
+            skip_note = "no re-encode needed" if is_local else "skipping video upload"
             log_msg(
                 "INFO",
-                f"[{site['name']}] Job #{job_id} already optimal (fast_path); skipping video upload for {rel_path}",
+                f"[{site['name']}] Job #{job_id} already optimal (fast_path); {skip_note} for {rel_path}",
             )
 
         poster_b64 = ""
         poster_sha = ""
         poster_rel = str(result.get("poster_rel_path") or "").lstrip("/")
         if poster_rel:
-            poster_abs = safe_join_under(scratch_dir, poster_rel)
+            poster_abs = safe_join_under(uploads_root, poster_rel)
             if os.path.exists(poster_abs) and os.path.getsize(poster_abs) > 0:
-                with open(poster_abs, "rb") as pf:
-                    poster_raw = pf.read()
-                poster_sha = hashlib.sha256(poster_raw).hexdigest()
-                poster_b64 = base64.b64encode(poster_raw).decode("ascii")
+                if not is_local:
+                    with open(poster_abs, "rb") as pf:
+                        poster_raw = pf.read()
+                    poster_sha = hashlib.sha256(poster_raw).hexdigest()
+                    poster_b64 = base64.b64encode(poster_raw).decode("ascii")
+            else:
+                poster_rel = ""
 
         hb_stop.set()
         if hb_thread is not None:
@@ -950,6 +1069,7 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
 
         complete_payload = {
             "worker_id": worker_id,
+            "local_files": is_local,
             "status": status,
             "codec": result.get("codec", "h264"),
             "source_codec": result.get("source_codec", ""),
@@ -958,10 +1078,11 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
             "duration": float(result.get("duration") or 0),
             "original_size": int(result.get("original_size") or 0),
             "target_rel_path": out_rel_path,
+            "poster_rel_path": poster_rel if is_local else "",
             "chunk_total": chunk_total,
             "video_sha256": video_sha256,
-            "poster_base64": poster_b64,
-            "poster_sha256": poster_sha,
+            "poster_base64": "" if is_local else poster_b64,
+            "poster_sha256": "" if is_local else poster_sha,
         }
         request_json(
             site,
@@ -993,7 +1114,7 @@ def process_single_job(site, job, worker_id, work_dir, watch_script):
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script):
+def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_mode="remote", uploads_dir=DEFAULT_UPLOADS_DIR):
     """Heartbeat all sites and claim/process at most one job per site pass; return True if any job ran."""
     processed_any = False
     hw = detect_hw_accel()
@@ -1011,6 +1132,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script):
                 f"{REST_NAMESPACE}/worker/heartbeat",
                 payload={
                     "worker_id": worker_id,
+                    "mode": worker_mode,
                     "state": "idle",
                     "vaapi_available": hw["vaapi_available"],
                     "vaapi_vendor": hw["vaapi_vendor"],
@@ -1027,6 +1149,14 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script):
             log_msg("WARN", f"[{site['name']}] Heartbeat failed: {exc}")
             continue
 
+        site_mode = str(hb.get("mode") or "").strip().lower()
+        if site_mode in ("local", "remote") and site_mode != worker_mode:
+            log_msg(
+                "WARN",
+                f"[{site['name']}] Mode mismatch: WordPress is set to MODE={site_mode} while container is running MODE={worker_mode}; skipping job claim.",
+            )
+            continue
+
         if not hb.get("enabled", True):
             continue
 
@@ -1039,7 +1169,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script):
                 site,
                 "POST",
                 f"{REST_NAMESPACE}/worker/claim",
-                payload={"worker_id": worker_id},
+                payload={"worker_id": worker_id, "mode": worker_mode},
                 worker_id=worker_id,
                 timeout=20,
             )
@@ -1050,7 +1180,15 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script):
         job = claim.get("job")
         if isinstance(job, dict) and job.get("id"):
             processed_any = True
-            process_single_job(site, job, worker_id, work_dir, watch_script)
+            process_single_job(
+                site,
+                job,
+                worker_id,
+                work_dir,
+                watch_script,
+                worker_mode=worker_mode,
+                uploads_dir=uploads_dir,
+            )
 
     return processed_any
 
@@ -1067,17 +1205,24 @@ def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
+    worker_mode = resolve_worker_mode()
+    uploads_dir = os.environ.get("UPLOADS_DIR", DEFAULT_UPLOADS_DIR)
+
     try:
         sites = load_sites_from_env()
     except ValueError as exc:
         log_msg("ERROR", str(exc))
         sys.exit(1)
 
+    if worker_mode == "local" and not os.path.isdir(uploads_dir):
+        log_msg("ERROR", f"MODE=local requires WordPress uploads mounted at {uploads_dir}.")
+        sys.exit(1)
+
     worker_id = resolve_worker_id()
     work_dir = DEFAULT_WORK_DIR
     watch_script = os.environ.get("WATCH_SCRIPT", DEFAULT_WATCH_SCRIPT)
-    poll_active = DEFAULT_POLL_INTERVAL
-    poll_idle = DEFAULT_POLL_IDLE_INTERVAL
+    poll_active = LOCAL_POLL_INTERVAL if worker_mode == "local" else DEFAULT_POLL_INTERVAL
+    poll_idle = LOCAL_POLL_IDLE_INTERVAL if worker_mode == "local" else DEFAULT_POLL_IDLE_INTERVAL
     started_at = int(time.time())
 
     os.makedirs(work_dir, exist_ok=True)
@@ -1087,16 +1232,27 @@ def main():
         if entry.startswith("job-"):
             shutil.rmtree(os.path.join(work_dir, entry), ignore_errors=True)
 
+    if worker_mode == "local":
+        cleanup_orphaned_local_tmp_files(uploads_dir)
+
     hw = detect_hw_accel()
     site_list = ", ".join(f"{s['name']}={s['url']}" for s in sites)
     log_msg(
         "INFO",
-        f"Starting remote worker '{worker_id}' for {len(sites)} site(s) ({site_list}) HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
+        f"Starting {worker_mode} worker '{worker_id}' for {len(sites)} site(s) ({site_list}) HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
     )
 
     last_active_at = 0.0
     while not STOP_EVENT.is_set():
-        ran_job = run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script)
+        ran_job = run_poll_cycle(
+            sites,
+            worker_id,
+            started_at,
+            work_dir,
+            watch_script,
+            worker_mode=worker_mode,
+            uploads_dir=uploads_dir,
+        )
         if STOP_EVENT.is_set():
             break
 
@@ -1115,14 +1271,14 @@ def main():
                 site,
                 "POST",
                 f"{REST_NAMESPACE}/worker/heartbeat",
-                payload={"worker_id": worker_id, "state": "stopped"},
+                payload={"worker_id": worker_id, "mode": worker_mode, "state": "stopped"},
                 worker_id=worker_id,
                 timeout=5,
             )
         except Exception:
             pass
 
-    log_msg("INFO", "Remote worker stopped cleanly.")
+    log_msg("INFO", f"{worker_mode.capitalize()} worker stopped cleanly.")
 
 
 if __name__ == "__main__":

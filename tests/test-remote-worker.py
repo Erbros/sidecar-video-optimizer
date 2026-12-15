@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for Remote Worker Mode (HMAC auth, replay protection, multi-site, chunking, fast-path)."""
+"""End-to-end tests for unified Local and Remote Worker Modes (HMAC auth, replay protection, multi-site, chunking, local I/O, fast-path)."""
 
 import base64
 import hashlib
@@ -33,10 +33,12 @@ WORKER = load_worker_module()
 
 
 class MockWordPressState:
-    def __init__(self, secret, job_spec, max_chunk_bytes=65536):
+    def __init__(self, secret, job_spec, max_chunk_bytes=65536, mode="remote", uploads_dir=None):
         self.secret = secret
         self.job_spec = job_spec
         self.max_chunk_bytes = max_chunk_bytes
+        self.mode = mode
+        self.uploads_dir = uploads_dir
         self.claimed = False
         self.seen_nonces = set()
         self.heartbeats = []
@@ -108,6 +110,9 @@ def make_handler(state):
 
             job_id = state.job_spec["id"]
             if route == f"/sidecar-video-optimizer/v1/worker/jobs/{job_id}/download":
+                if state.mode != "remote":
+                    self._send_json(403, {"code": "svopt_local_mode_no_transfer"})
+                    return
                 src_file = state.job_spec["source_file"]
                 with open(src_file, "rb") as fh:
                     raw = fh.read()
@@ -173,7 +178,7 @@ def make_handler(state):
                     200,
                     {
                         "ok": True,
-                        "mode": "remote",
+                        "mode": state.mode,
                         "enabled": True,
                         "pending_jobs": pending,
                         "max_chunk_bytes": state.max_chunk_bytes,
@@ -183,6 +188,11 @@ def make_handler(state):
                 return
 
             if route == f"{ns}/worker/claim":
+                req_data = json.loads(body.decode("utf-8")) if body else {}
+                req_mode = str(req_data.get("mode") or "").strip().lower()
+                if req_mode in ("local", "remote") and req_mode != state.mode:
+                    self._send_json(409, {"code": "svopt_mode_mismatch"})
+                    return
                 with state.lock:
                     if state.claimed or state.completed:
                         job_out = None
@@ -207,6 +217,7 @@ def make_handler(state):
                     200,
                     {
                         "job": job_out,
+                        "mode": state.mode,
                         "enabled": True,
                         "max_chunk_bytes": state.max_chunk_bytes,
                         "settings": state.job_spec["settings"],
@@ -222,6 +233,9 @@ def make_handler(state):
                 return
 
             if route == f"{ns}/worker/jobs/{job_id}/chunk":
+                if state.mode != "remote":
+                    self._send_json(403, {"code": "svopt_local_mode_no_transfer"})
+                    return
                 idx = int(self.headers.get("X-SVOPT-Chunk-Index", "-1"))
                 total = int(self.headers.get("X-SVOPT-Chunk-Total", "0"))
                 chunk_sha = (self.headers.get("X-SVOPT-Chunk-SHA256", "") or "").lower()
@@ -235,31 +249,64 @@ def make_handler(state):
 
             if route == f"{ns}/worker/jobs/{job_id}/complete":
                 data = json.loads(body.decode("utf-8"))
-                if data.get("status") == "transcoded":
-                    chunk_total = int(data["chunk_total"])
-                    assembled = bytearray()
-                    for i in range(chunk_total):
-                        if i not in state.chunks:
-                            self._send_json(400, {"code": "missing_chunk", "index": i})
+                if state.mode == "local":
+                    if not data.get("local_files"):
+                        self._send_json(400, {"code": "svopt_local_files_required"})
+                        return
+                    if int(data.get("chunk_total", 0)) != 0:
+                        self._send_json(400, {"code": "svopt_unexpected_chunks"})
+                        return
+                    target_rel = str(data.get("target_rel_path") or state.job_spec["rel_path"]).lstrip("/")
+                    target_abs = os.path.join(state.uploads_dir, target_rel)
+                    if not os.path.isfile(target_abs):
+                        self._send_json(404, {"code": "svopt_target_missing"})
+                        return
+                    if data.get("status") == "transcoded":
+                        with open(target_abs, "rb") as tfh:
+                            actual_sha = hashlib.sha256(tfh.read()).hexdigest()
+                        if actual_sha != data.get("video_sha256"):
+                            self._send_json(400, {"code": "video_sha_mismatch"})
                             return
-                        assembled.extend(state.chunks[i])
-                    if hashlib.sha256(bytes(assembled)).hexdigest() != data.get("video_sha256"):
-                        self._send_json(400, {"code": "video_sha_mismatch"})
+                        state.assembled_path = target_abs
+                    poster_rel = str(data.get("poster_rel_path") or "").lstrip("/")
+                    if poster_rel:
+                        poster_abs = os.path.join(state.uploads_dir, poster_rel)
+                        if not os.path.isfile(poster_abs):
+                            self._send_json(404, {"code": "svopt_poster_missing"})
+                            return
+                        with open(poster_abs, "rb") as pfh:
+                            if not pfh.read(3).startswith(b"\xff\xd8\xff"):
+                                self._send_json(400, {"code": "invalid_jpeg"})
+                                return
+                else:
+                    if data.get("local_files"):
+                        self._send_json(400, {"code": "svopt_mode_mismatch"})
                         return
-                    out_path = os.path.join(state.job_spec["output_dir"], "assembled.mp4")
-                    with open(out_path, "wb") as out:
-                        out.write(assembled)
-                    state.assembled_path = out_path
+                    if data.get("status") == "transcoded":
+                        chunk_total = int(data["chunk_total"])
+                        assembled = bytearray()
+                        for i in range(chunk_total):
+                            if i not in state.chunks:
+                                self._send_json(400, {"code": "missing_chunk", "index": i})
+                                return
+                            assembled.extend(state.chunks[i])
+                        if hashlib.sha256(bytes(assembled)).hexdigest() != data.get("video_sha256"):
+                            self._send_json(400, {"code": "video_sha_mismatch"})
+                            return
+                        out_path = os.path.join(state.job_spec["output_dir"], "assembled.mp4")
+                        with open(out_path, "wb") as out:
+                            out.write(assembled)
+                        state.assembled_path = out_path
 
-                poster_b64 = data.get("poster_base64") or ""
-                if poster_b64:
-                    poster_bytes = base64.b64decode(poster_b64)
-                    if data.get("poster_sha256") and hashlib.sha256(poster_bytes).hexdigest() != data["poster_sha256"]:
-                        self._send_json(400, {"code": "poster_sha_mismatch"})
-                        return
-                    if not poster_bytes.startswith(b"\xff\xd8\xff"):
-                        self._send_json(400, {"code": "invalid_jpeg"})
-                        return
+                    poster_b64 = data.get("poster_base64") or ""
+                    if poster_b64:
+                        poster_bytes = base64.b64decode(poster_b64)
+                        if data.get("poster_sha256") and hashlib.sha256(poster_bytes).hexdigest() != data["poster_sha256"]:
+                            self._send_json(400, {"code": "poster_sha_mismatch"})
+                            return
+                        if not poster_bytes.startswith(b"\xff\xd8\xff"):
+                            self._send_json(400, {"code": "invalid_jpeg"})
+                            return
 
                 with state.lock:
                     state.completed = data
@@ -797,6 +844,239 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         finally:
             srv_redir.shutdown()
             srv_redir.server_close()
+
+    def test_local_mode_direct_io_zero_http_transfer_zero_svopt_and_mode_mismatch(self):
+        uploads_dir = os.path.join(self.tmpdir, "local-uploads")
+        sub_dir = os.path.join(uploads_dir, "2026", "12")
+        os.makedirs(sub_dir, exist_ok=True)
+
+        # 1. Create an unoptimized local video + an orphaned temp file to verify cleanup
+        local_raw = os.path.join(sub_dir, "local_raw.mp4")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=44100:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                "1200k",
+                "-c:a",
+                "aac",
+                "-ac",
+                "1",
+                "-ar",
+                "44100",
+                "-b:a",
+                "96k",
+                "-f",
+                "mp4",
+                local_raw,
+            ],
+            check=True,
+        )
+
+        orphan_tmp = os.path.join(sub_dir, ".aborted.mp4.svopt.tmp")
+        with open(orphan_tmp, "wb") as fh:
+            fh.write(b"partial")
+        removed = WORKER.cleanup_orphaned_local_tmp_files(uploads_dir)
+        self.assertEqual(removed, 1)
+        self.assertFalse(os.path.exists(orphan_tmp))
+        self.assertTrue(os.path.isfile(local_raw))
+
+        # 2. Create an already wp-optimized video for Local Mode fast-path poster extraction
+        local_opt = os.path.join(sub_dir, "local_preopt.mp4")
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=30:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-b:v",
+                "800k",
+                "-map_metadata",
+                "-1",
+                "-metadata",
+                "comment=wp-optimized",
+                "-movflags",
+                "+faststart",
+                "-an",
+                "-f",
+                "mp4",
+                local_opt,
+            ],
+            check=True,
+        )
+
+        local_settings = {
+            "enabled": True,
+            "max_width": 1920,
+            "max_height": 1080,
+            "max_bitrate": 6000000,
+            "transcode_max_bitrate": 6000000,
+            "crf": 23,
+            "vaapi_qp": 24,
+            "prefer_vaapi": False,
+            "audio_bitrate": "128k",
+            "allowed_extensions": ["mp4", "mov"],
+            "generate_poster": True,
+            "poster_position_percent": 25,
+        }
+
+        state_transcode = MockWordPressState(
+            secret="f" * 64,
+            mode="local",
+            uploads_dir=uploads_dir,
+            job_spec={
+                "id": 401,
+                "attachment_id": 701,
+                "rel_path": "2026/12/local_raw.mp4",
+                "source_file": local_raw,
+                "output_dir": self.tmpdir,
+                "settings": local_settings,
+            },
+        )
+        state_preopt = MockWordPressState(
+            secret="1" * 64,
+            mode="local",
+            uploads_dir=uploads_dir,
+            job_spec={
+                "id": 402,
+                "attachment_id": 702,
+                "rel_path": "2026/12/local_preopt.mp4",
+                "source_file": local_opt,
+                "output_dir": self.tmpdir,
+                "already_optimized": True,
+                "skip_reason": "wp_optimized_tag",
+                "width": 640,
+                "height": 360,
+                "duration": 2.0,
+                "settings": local_settings,
+            },
+        )
+        state_mismatch = MockWordPressState(
+            secret="2" * 64,
+            mode="remote",  # Deliberately disagrees with worker_mode="local"
+            uploads_dir=uploads_dir,
+            job_spec={
+                "id": 403,
+                "attachment_id": 703,
+                "rel_path": "2026/12/local_raw.mp4",
+                "source_file": local_raw,
+                "output_dir": self.tmpdir,
+                "settings": local_settings,
+            },
+        )
+
+        srv_t = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_transcode))
+        srv_p = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_preopt))
+        srv_m = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_mismatch))
+        threads = [
+            threading.Thread(target=srv_t.serve_forever, daemon=True),
+            threading.Thread(target=srv_p.serve_forever, daemon=True),
+            threading.Thread(target=srv_m.serve_forever, daemon=True),
+        ]
+        for t in threads:
+            t.start()
+
+        try:
+            os.environ["ALLOW_INSECURE_HTTP"] = "true"
+            os.environ["ENABLE_VAAPI"] = "false"
+
+            sites = [
+                {"name": "local-transcode", "url": f"http://127.0.0.1:{srv_t.server_port}", "secret": state_transcode.secret},
+                {"name": "local-preopt", "url": f"http://127.0.0.1:{srv_p.server_port}", "secret": state_preopt.secret},
+                {"name": "mode-mismatch", "url": f"http://127.0.0.1:{srv_m.server_port}", "secret": state_mismatch.secret},
+            ]
+            work_dir = os.path.join(self.tmpdir, "work-local")
+            os.makedirs(work_dir, exist_ok=True)
+
+            ran = WORKER.run_poll_cycle(
+                sites,
+                "local-ci-worker",
+                int(time.time()),
+                work_dir,
+                WATCH_SCRIPT_PATH,
+                worker_mode="local",
+                uploads_dir=uploads_dir,
+            )
+            self.assertTrue(ran)
+
+            # Verify Case 1: Local transcode completed in-place with 0 HTTP downloads and 0 chunk uploads
+            self.assertIsNone(state_transcode.failed)
+            self.assertIsNotNone(state_transcode.completed)
+            self.assertEqual(state_transcode.completed["status"], "transcoded")
+            self.assertTrue(state_transcode.completed["local_files"])
+            self.assertEqual(state_transcode.completed["chunk_total"], 0)
+            self.assertEqual(state_transcode.completed["poster_base64"], "")
+            self.assertEqual(state_transcode.completed["poster_rel_path"], "2026/12/local_raw-poster.jpg")
+            self.assertEqual(state_transcode.download_requests, 0)
+            self.assertEqual(len(state_transcode.chunks), 0)
+            self.assertTrue(os.path.isfile(os.path.join(sub_dir, "local_raw-poster.jpg")))
+
+            probe_json = subprocess.check_output(
+                ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", local_raw],
+                text=True,
+            )
+            probe = json.loads(probe_json)
+            a_stream = next(s for s in probe["streams"] if s["codec_type"] == "audio")
+            self.assertEqual(a_stream["channels"], 2)
+            self.assertEqual(a_stream["sample_rate"], "48000")
+            self.assertEqual(probe["format"]["tags"].get("comment"), "wp-optimized")
+
+            # Verify Case 2: Local already_optimized shortcut extracted poster directly on disk with 0 HTTP transfer
+            self.assertIsNone(state_preopt.failed)
+            self.assertIsNotNone(state_preopt.completed)
+            self.assertEqual(state_preopt.completed["status"], "fast_path")
+            self.assertTrue(state_preopt.completed["local_files"])
+            self.assertEqual(state_preopt.completed["poster_rel_path"], "2026/12/local_preopt-poster.jpg")
+            self.assertEqual(state_preopt.completed["poster_base64"], "")
+            self.assertEqual(state_preopt.download_requests, 0)
+            self.assertEqual(len(state_preopt.chunks), 0)
+            self.assertTrue(os.path.isfile(os.path.join(sub_dir, "local_preopt-poster.jpg")))
+
+            # Verify Case 3: Mode mismatch heartbeats with mode=local and skips claiming remote site's job
+            self.assertEqual(len(state_mismatch.heartbeats), 1)
+            self.assertEqual(state_mismatch.heartbeats[0].get("mode"), "local")
+            self.assertFalse(state_mismatch.claimed)
+            self.assertIsNone(state_mismatch.completed)
+
+            # Verify ZERO .svopt or hidden state files were created anywhere in uploads_dir
+            for root, dirs, files in os.walk(uploads_dir):
+                for name in dirs + files:
+                    self.assertFalse(name.startswith("."), f"Unexpected hidden file/dir in uploads: {os.path.join(root, name)}")
+                    self.assertNotIn("svopt", name.lower(), f"Unexpected svopt artifact in uploads: {os.path.join(root, name)}")
+
+            # Verify ephemeral work_dir scratch directories were cleaned up
+            self.assertEqual(os.listdir(work_dir), [])
+        finally:
+            srv_t.shutdown()
+            srv_t.server_close()
+            srv_p.shutdown()
+            srv_p.server_close()
+            srv_m.shutdown()
+            srv_m.server_close()
 
 
 if __name__ == "__main__":

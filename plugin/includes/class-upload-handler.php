@@ -328,7 +328,7 @@ class SVOPT_Upload_Handler {
 		update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
 		update_post_meta( $attachment_id, '_svopt_opt_queued_at', (string) time() );
 
-		if ( 'remote' === ( $settings['mode'] ?? 'local' ) && $this->job_queue ) {
+		if ( $this->job_queue ) {
 			$this->job_queue->enqueue_attachment( $attachment_id );
 		}
 

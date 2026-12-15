@@ -45,7 +45,16 @@ services:
       - /dev/dri:/dev/dri
     # For NVIDIA NVENC hardware encoding, install NVIDIA Container Toolkit and uncomment:
     # gpus: all
+    depends_on:
+      - wordpress
     environment:
+      MODE: local
+      # Copy WP_SECRET from WordPress Admin -> Settings -> Sidecar Video Optimizer.
+      # When using an internal Docker HTTP URL like http://wordpress, also enable
+      # "Allow HTTP for Worker Connections" in WordPress plugin settings.
+      WP_URL: http://wordpress
+      WP_SECRET: ${WP_SECRET}
+      ALLOW_INSECURE_HTTP: "true"
       PUID: 33
       PGID: 33
       CPU_CORES: "0,1"

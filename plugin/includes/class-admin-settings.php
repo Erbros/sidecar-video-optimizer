@@ -1,6 +1,6 @@
 <?php
 /**
- * Admin settings page, shared JSON config writer, and sync status controls.
+ * Admin settings page, worker connection card, and sync status controls.
  *
  * @package SidecarVideoOptimizer
  */
@@ -19,7 +19,7 @@ class SVOPT_Admin_Settings {
 	private $meta_sync;
 
 	/**
-	 * Optional remote job queue instance.
+	 * Optional worker job queue instance.
 	 *
 	 * @var SVOPT_Job_Queue|null
 	 */
@@ -29,7 +29,7 @@ class SVOPT_Admin_Settings {
 	 * Constructor.
 	 *
 	 * @param SVOPT_Meta_Sync      $meta_sync Meta sync instance.
-	 * @param SVOPT_Job_Queue|null $job_queue Optional remote job queue instance.
+	 * @param SVOPT_Job_Queue|null $job_queue Optional worker job queue instance.
 	 */
 	public function __construct( SVOPT_Meta_Sync $meta_sync, $job_queue = null ) {
 		$this->meta_sync = $meta_sync;
@@ -43,43 +43,27 @@ class SVOPT_Admin_Settings {
 		add_action( 'admin_menu', array( $this, 'register_settings_page' ) );
 		add_action( 'admin_init', array( $this, 'register_settings' ) );
 		add_action( 'admin_init', array( $this, 'ensure_cron_scheduled' ) );
-		add_action( 'admin_init', array( $this, 'maybe_ensure_config_file' ) );
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_admin_assets' ) );
-		add_action( 'admin_post_svopt_process_queue', array( $this, 'handle_manual_queue_sync' ) );
 		add_action( 'admin_post_svopt_trigger_scan', array( $this, 'handle_manual_scan_trigger' ) );
 		add_action( 'admin_post_svopt_retry_failed', array( $this, 'handle_retry_failed' ) );
 		add_action( 'admin_post_svopt_clear_history', array( $this, 'handle_clear_history' ) );
 		add_action( 'admin_post_svopt_regenerate_secret', array( $this, 'handle_regenerate_secret' ) );
-		add_action( 'add_option_' . SVOPT_OPTION_KEY, array( $this, 'on_settings_added' ), 10, 2 );
-		add_action( 'update_option_' . SVOPT_OPTION_KEY, array( $this, 'on_settings_updated' ), 10, 2 );
 		add_action( 'admin_notices', array( $this, 'render_admin_notices' ) );
 		add_filter( 'manage_media_columns', array( $this, 'add_media_library_column' ) );
 		add_action( 'manage_media_custom_column', array( $this, 'render_media_library_column' ), 10, 2 );
 	}
 
 	/**
-	 * Ensure the 1-minute WP-Cron schedule stays registered without running checks on frontend requests.
+	 * Ensure the hourly WP-Cron housekeeping schedule stays registered and migrate legacy 1-minute schedules.
 	 */
 	public function ensure_cron_scheduled() {
-		if ( ! wp_next_scheduled( SVOPT_CRON_HOOK ) ) {
-			wp_schedule_event( time() + 60, 'svopt_every_minute', SVOPT_CRON_HOOK );
+		$schedule = wp_get_schedule( SVOPT_CRON_HOOK );
+		if ( 'svopt_every_minute' === $schedule ) {
+			wp_clear_scheduled_hook( SVOPT_CRON_HOOK );
+			$schedule = false;
 		}
-	}
-
-	/**
-	 * Self-heal missing config JSON once the uploads directory becomes writable.
-	 */
-	public function maybe_ensure_config_file() {
-		if ( wp_doing_ajax() || wp_doing_cron() || ! current_user_can( 'manage_options' ) ) {
-			return;
-		}
-
-		$paths = svopt_get_upload_paths();
-		if ( ! is_dir( $paths['state_dir'] ) || ! file_exists( $paths['state_dir'] . '/.htaccess' ) ) {
-			svopt_ensure_state_dir();
-		}
-		if ( ! file_exists( $paths['config_file'] ) && wp_is_writable( $paths['state_dir'] ) ) {
-			self::write_config_file( svopt_get_settings() );
+		if ( ! $schedule ) {
+			wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', SVOPT_CRON_HOOK );
 		}
 	}
 
@@ -169,7 +153,7 @@ class SVOPT_Admin_Settings {
 			'svopt_mode_section',
 			__( 'Deployment Mode', 'sidecar-video-optimizer' ),
 			function () {
-				echo '<p>' . esc_html__( 'Choose whether the Docker container shares your WordPress /uploads volume locally or runs on a separate server/NAS over HTTPS.', 'sidecar-video-optimizer' ) . '</p>';
+				echo '<p>' . esc_html__( 'Choose whether the Docker worker accesses your /uploads volume directly on the same host (Local Mode) or downloads and uploads videos over HTTPS from a separate server/NAS (Remote Mode). Both modes share the same authenticated WordPress REST API and job queue.', 'sidecar-video-optimizer' ) . '</p>';
 			},
 			'sidecar-video-optimizer'
 		);
@@ -184,16 +168,16 @@ class SVOPT_Admin_Settings {
 
 		$this->add_checkbox_field(
 			'allow_insecure_http',
-			__( 'Allow HTTP for Remote Worker (Testing / LAN Only)', 'sidecar-video-optimizer' ),
+			__( 'Allow HTTP for Worker Connections (Local Docker / LAN Only)', 'sidecar-video-optimizer' ),
 			'svopt_mode_section',
-			__( 'Remote Worker requires HTTPS by default. Enable this only when WordPress and the worker communicate over a trusted private LAN, WireGuard/VPN tunnel, or local test environment without TLS.', 'sidecar-video-optimizer' )
+			__( 'Worker REST requests require HTTPS by default. Enable this when WordPress and the Docker worker communicate over an internal Docker network (e.g., http://wordpress), private LAN, or WireGuard/VPN tunnel without TLS.', 'sidecar-video-optimizer' )
 		);
 
 		add_settings_section(
 			'svopt_transcode_section',
 			__( 'Transcoding & Sidecar Settings', 'sidecar-video-optimizer' ),
 			function () {
-				echo '<p>' . esc_html__( 'In Local Mode these settings are written to /uploads/.svopt/config.json. In Remote Mode the worker receives them automatically over the REST API.', 'sidecar-video-optimizer' ) . '</p>';
+				echo '<p>' . esc_html__( 'These settings are delivered automatically to the Docker worker over the authenticated REST API in both Local and Remote modes.', 'sidecar-video-optimizer' ) . '</p>';
 			},
 			'sidecar-video-optimizer'
 		);
@@ -202,13 +186,7 @@ class SVOPT_Admin_Settings {
 			'enabled',
 			__( 'Enable Sidecar Processing', 'sidecar-video-optimizer' ),
 			'svopt_transcode_section',
-			__( 'Allow the Docker sidecar to optimize newly uploaded videos.', 'sidecar-video-optimizer' )
-		);
-		$this->add_checkbox_field(
-			'scan_existing_on_start',
-			__( 'Scan Existing Videos on Container Startup', 'sidecar-video-optimizer' ),
-			'svopt_transcode_section',
-			__( 'When enabled, the sidecar scans the entire /uploads directory every time the container starts, including older pre-existing videos. Leave disabled to optimize only newly uploaded videos (with automatic recovery for uploads missed during container restarts).', 'sidecar-video-optimizer' )
+			__( 'Allow the Docker worker to optimize newly uploaded videos.', 'sidecar-video-optimizer' )
 		);
 		$this->add_number_field(
 			'max_width',
@@ -558,7 +536,7 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Sanitize and clamp submitted plugin settings and always sync .svopt/config.json.
+	 * Sanitize and clamp submitted plugin settings.
 	 *
 	 * @param mixed $input Raw submitted settings.
 	 * @return array<string, mixed>
@@ -588,20 +566,17 @@ class SVOPT_Admin_Settings {
 			? $this->parse_mbps_to_bps( $input['transcode_max_bitrate_mbps'], $defaults['transcode_max_bitrate'], 500000, 50000000 )
 			: $this->clamp_int( $input['transcode_max_bitrate'] ?? $defaults['transcode_max_bitrate'], 500000, 50000000 );
 
-		$mode = isset( $input['mode'] ) && 'remote' === sanitize_key( (string) $input['mode'] ) ? 'remote' : 'local';
-		if ( 'remote' === $mode ) {
-			$had_secret = ( '' !== SVOPT_Remote_API::get_secret() );
-			$secret     = SVOPT_Remote_API::ensure_secret();
-			if ( ! $had_secret && '' !== $secret ) {
-				set_transient( 'svopt_flash_secret_' . get_current_user_id(), $secret, 300 );
-			}
+		$mode       = isset( $input['mode'] ) && 'remote' === sanitize_key( (string) $input['mode'] ) ? 'remote' : 'local';
+		$had_secret = ( '' !== SVOPT_Remote_API::get_secret() );
+		$secret     = SVOPT_Remote_API::ensure_secret();
+		if ( ! $had_secret && '' !== $secret ) {
+			set_transient( 'svopt_flash_secret_' . get_current_user_id(), $secret, 300 );
 		}
 
-		$sanitized = array(
+		return array(
 			'mode'                          => $mode,
 			'allow_insecure_http'           => ! empty( $input['allow_insecure_http'] ),
 			'enabled'                       => ! empty( $input['enabled'] ),
-			'scan_existing_on_start'        => ! empty( $input['scan_existing_on_start'] ),
 			'max_width'                     => $this->clamp_int( $input['max_width'] ?? $defaults['max_width'], 320, 3840 ),
 			'max_height'                    => $this->clamp_int( $input['max_height'] ?? $defaults['max_height'], 240, 2160 ),
 			'max_bitrate'                   => $max_bitrate,
@@ -618,11 +593,6 @@ class SVOPT_Admin_Settings {
 			'show_media_library_info'       => ! empty( $input['show_media_library_info'] ),
 			'optimize_video_preload'        => ! empty( $input['optimize_video_preload'] ),
 		);
-
-		// Write config on every settings form submission even when option values match defaults.
-		$this->persist_config_with_notice( $sanitized );
-
-		return $sanitized;
 	}
 
 	/**
@@ -664,118 +634,7 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Write config JSON when the option is first added.
-	 *
-	 * @param string $option Option name.
-	 * @param mixed  $value  Option value.
-	 */
-	public function on_settings_added( $option, $value ) {
-		$settings = is_array( $value ) ? $value : svopt_get_settings();
-		$this->persist_config_with_notice( $settings );
-	}
-
-	/**
-	 * Write config JSON whenever settings are updated.
-	 *
-	 * @param mixed $old_value Previous value.
-	 * @param mixed $new_value New value.
-	 */
-	public function on_settings_updated( $old_value, $new_value ) {
-		$settings = is_array( $new_value ) ? $new_value : svopt_get_settings();
-		$this->persist_config_with_notice( $settings );
-	}
-
-	/**
-	 * Write config JSON and record transient error flag if writing failed.
-	 *
-	 * @param array<string, mixed> $settings Settings array.
-	 */
-	private function persist_config_with_notice( $settings ) {
-		if ( ! self::write_config_file( $settings ) ) {
-			set_transient( 'svopt_config_write_error', 1, 60 );
-		} else {
-			delete_transient( 'svopt_config_write_error' );
-		}
-	}
-
-	/**
-	 * Atomically write .svopt/config.json inside the protected uploads/.svopt directory via WP_Filesystem.
-	 *
-	 * @param array<string, mixed> $settings Settings array.
-	 * @return bool
-	 */
-	public static function write_config_file( $settings ) {
-		if ( ! svopt_ensure_state_dir() ) {
-			return false;
-		}
-
-		$paths       = svopt_get_upload_paths();
-		$state_dir   = $paths['state_dir'];
-		$config_file = $paths['config_file'];
-
-		if ( ! wp_is_writable( $state_dir ) ) {
-			return false;
-		}
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs ) {
-			return false;
-		}
-
-		$payload = array(
-			'enabled'                 => ! empty( $settings['enabled'] ),
-			'scan_existing_on_start'  => ! empty( $settings['scan_existing_on_start'] ),
-			'max_width'               => (int) ( $settings['max_width'] ?? 1920 ),
-			'max_height'              => (int) ( $settings['max_height'] ?? 1080 ),
-			'max_bitrate'             => (int) ( $settings['max_bitrate'] ?? 6000000 ),
-			'crf'                     => (int) ( $settings['crf'] ?? 23 ),
-			'vaapi_qp'                => (int) ( $settings['vaapi_qp'] ?? 24 ),
-			'transcode_max_bitrate'   => (int) ( $settings['transcode_max_bitrate'] ?? 6000000 ),
-			'prefer_vaapi'            => ! empty( $settings['prefer_vaapi'] ),
-			'audio_bitrate'           => (string) ( $settings['audio_bitrate'] ?? '128k' ),
-			'allowed_extensions'      => svopt_get_enabled_video_extensions( $settings ),
-			'generate_poster'         => ! empty( $settings['generate_poster'] ),
-			'poster_position_percent' => (int) ( $settings['poster_position_percent'] ?? 25 ),
-			'updated_at'              => gmdate( 'c' ),
-		);
-
-		$json = wp_json_encode( $payload, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES );
-		if ( ! is_string( $json ) ) {
-			return false;
-		}
-
-		$tmp_file = $state_dir . '/config.json.tmp';
-		if ( ! $fs->put_contents( $tmp_file, $json . "\n", FS_CHMOD_FILE ) ) {
-			return false;
-		}
-
-		if ( ! $fs->move( $tmp_file, $config_file, true ) ) {
-			wp_delete_file( $tmp_file );
-			return false;
-		}
-
-		return true;
-	}
-
-	/**
-	 * Handle nonce-protected "Process Queue Now" button submission.
-	 */
-	public function handle_manual_queue_sync() {
-		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_die( esc_html__( 'Unauthorized.', 'sidecar-video-optimizer' ) );
-		}
-
-		check_admin_referer( 'svopt_process_queue_action' );
-		$summary = $this->meta_sync->process_queue();
-
-		set_transient( 'svopt_sync_notice_' . get_current_user_id(), $summary, 30 );
-
-		wp_safe_redirect( admin_url( 'options-general.php?page=sidecar-video-optimizer' ) );
-		exit;
-	}
-
-	/**
-	 * Handle nonce-protected "Scan & Optimize Unprocessed Videos" button submission.
+	 * Handle nonce-protected "Queue All Unprocessed Videos" button submission.
 	 */
 	public function handle_manual_scan_trigger() {
 		if ( ! current_user_can( 'manage_options' ) ) {
@@ -786,31 +645,14 @@ class SVOPT_Admin_Settings {
 
 		$settings = svopt_get_settings();
 		$sidecar  = $this->meta_sync->get_sidecar_status();
+		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$queued   = $this->job_queue ? (int) $this->job_queue->enqueue_unprocessed_videos() : 0;
 
-		if ( 'remote' === ( $settings['mode'] ?? 'local' ) && $this->job_queue ) {
-			$queued = $this->job_queue->enqueue_unprocessed_videos();
-			set_transient(
-				'svopt_scan_notice_' . get_current_user_id(),
-				array(
-					'mode'   => 'remote',
-					'ok'     => true,
-					'queued' => (int) $queued,
-					'online' => ! empty( $sidecar['online'] ),
-				),
-				30
-			);
-			wp_safe_redirect( admin_url( 'options-general.php?page=sidecar-video-optimizer' ) );
-			exit;
-		}
-
-		$scan    = $this->meta_sync->trigger_local_scan();
-		$written = ! empty( $scan['ok'] );
-
-		$sidecar = $this->meta_sync->get_sidecar_status();
 		set_transient(
 			'svopt_scan_notice_' . get_current_user_id(),
 			array(
-				'ok'     => $written,
+				'mode'   => $mode,
+				'queued' => $queued,
 				'online' => ! empty( $sidecar['online'] ),
 			),
 			30
@@ -821,7 +663,7 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Handle nonce-protected "Retry Failed Jobs" action for Remote Worker Mode.
+	 * Handle nonce-protected "Retry Failed Jobs" action.
 	 */
 	public function handle_retry_failed() {
 		if ( ! current_user_can( 'manage_options' ) ) {
@@ -855,7 +697,7 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Handle nonce-protected "Regenerate Secret" action for Remote Worker Mode.
+	 * Handle nonce-protected "Regenerate Secret" action.
 	 */
 	public function handle_regenerate_secret() {
 		if ( ! current_user_can( 'manage_options' ) ) {
@@ -872,18 +714,11 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Display admin notices for config write errors, manual sync results, or scan requests.
+	 * Display admin notices for scan requests, secret rotation, retries, and history resets.
 	 */
 	public function render_admin_notices() {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			return;
-		}
-
-		if ( get_transient( 'svopt_config_write_error' ) ) {
-			delete_transient( 'svopt_config_write_error' );
-			echo '<div class="notice notice-error is-dismissible"><p>' .
-				esc_html__( 'Sidecar Video Optimizer could not write .svopt/config.json in the uploads directory. Check directory permissions.', 'sidecar-video-optimizer' ) .
-				'</p></div>';
 		}
 
 		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
@@ -891,56 +726,35 @@ class SVOPT_Admin_Settings {
 			return;
 		}
 
-		$transient_key = 'svopt_sync_notice_' . get_current_user_id();
-		$summary       = get_transient( $transient_key );
-		if ( is_array( $summary ) ) {
-			delete_transient( $transient_key );
-			$processed = isset( $summary['processed'] ) ? (int) $summary['processed'] : 0;
-			$retried   = isset( $summary['retried'] ) ? (int) $summary['retried'] : 0;
-			echo '<div class="notice notice-success is-dismissible"><p>' .
-				esc_html(
-					sprintf(
-						/* translators: 1: processed job count, 2: retried job count */
-						__( 'Queue sync finished. Processed: %1$d, Queued for retry: %2$d.', 'sidecar-video-optimizer' ),
-						$processed,
-						$retried
-					)
-				) .
-				'</p></div>';
-		}
-
 		$scan_key    = 'svopt_scan_notice_' . get_current_user_id();
 		$scan_notice = get_transient( $scan_key );
 		if ( is_array( $scan_notice ) ) {
 			delete_transient( $scan_key );
-			if ( 'remote' === ( $scan_notice['mode'] ?? 'local' ) ) {
-				$queued = isset( $scan_notice['queued'] ) ? (int) $scan_notice['queued'] : 0;
-				if ( $queued > 0 ) {
-					echo '<div class="notice notice-success is-dismissible"><p>' .
-						esc_html(
-							sprintf(
-								/* translators: %d: queued unprocessed video count */
-								__( 'Queued %d unprocessed video(s) for the remote worker.', 'sidecar-video-optimizer' ),
-								$queued
-							)
-						) .
-						'</p></div>';
-				} else {
-					echo '<div class="notice notice-info is-dismissible"><p>' .
-						esc_html__( 'All existing Media Library videos are already optimized or queued.', 'sidecar-video-optimizer' ) .
-						'</p></div>';
-				}
-			} elseif ( empty( $scan_notice['ok'] ) ) {
-				echo '<div class="notice notice-error is-dismissible"><p>' .
-					esc_html__( 'Could not write the scan trigger file in the uploads directory. Check folder permissions.', 'sidecar-video-optimizer' ) .
-					'</p></div>';
-			} elseif ( ! empty( $scan_notice['online'] ) ) {
+			$queued = isset( $scan_notice['queued'] ) ? (int) $scan_notice['queued'] : 0;
+			$online = ! empty( $scan_notice['online'] );
+			if ( $queued > 0 && $online ) {
 				echo '<div class="notice notice-success is-dismissible"><p>' .
-					esc_html__( 'Scan requested. The Docker sidecar will scan the uploads folder and process any unprocessed videos shortly.', 'sidecar-video-optimizer' ) .
+					esc_html(
+						sprintf(
+							/* translators: %d: queued unprocessed video count */
+							__( 'Queued %d unprocessed video(s) for the Docker worker.', 'sidecar-video-optimizer' ),
+							$queued
+						)
+					) .
+					'</p></div>';
+			} elseif ( $queued > 0 ) {
+				echo '<div class="notice notice-warning is-dismissible"><p>' .
+					esc_html(
+						sprintf(
+							/* translators: %d: queued unprocessed video count */
+							__( 'Queued %d unprocessed video(s), but the Docker worker does not appear online yet. Start the container with WP_URL and WP_SECRET to begin processing.', 'sidecar-video-optimizer' ),
+							$queued
+						)
+					) .
 					'</p></div>';
 			} else {
-				echo '<div class="notice notice-warning is-dismissible"><p>' .
-					esc_html__( 'Scan trigger file written, but the Docker sidecar does not appear online yet. Make sure the sidecar container is running and sharing the /uploads volume.', 'sidecar-video-optimizer' ) .
+				echo '<div class="notice notice-info is-dismissible"><p>' .
+					esc_html__( 'All existing Media Library videos are already optimized or queued.', 'sidecar-video-optimizer' ) .
 					'</p></div>';
 			}
 		}
@@ -949,7 +763,7 @@ class SVOPT_Admin_Settings {
 		if ( get_transient( $secret_key ) ) {
 			delete_transient( $secret_key );
 			echo '<div class="notice notice-success is-dismissible"><p>' .
-				esc_html__( 'Generated a new remote worker secret. The previous secret has been permanently invalidated — copy the new secret shown once below and update WP_SECRET in your Docker container.', 'sidecar-video-optimizer' ) .
+				esc_html__( 'Generated a new worker shared secret. The previous secret has been permanently invalidated — copy the new secret shown once below and update WP_SECRET in your Docker container.', 'sidecar-video-optimizer' ) .
 				'</p></div>';
 		}
 
@@ -961,7 +775,7 @@ class SVOPT_Admin_Settings {
 				esc_html(
 					sprintf(
 						/* translators: %d: number of requeued failed jobs */
-						__( 'Requeued %d failed remote job(s) for retry.', 'sidecar-video-optimizer' ),
+						__( 'Requeued %d failed job(s) for retry.', 'sidecar-video-optimizer' ),
 						(int) $retried_failed
 					)
 				) .
@@ -976,7 +790,7 @@ class SVOPT_Admin_Settings {
 				esc_html(
 					sprintf(
 						/* translators: %d: number of video attachments whose history was cleared */
-						__( 'Optimization history cleared (%d video(s) reset to Not Yet Processed). No video files, poster images, or posts were deleted. You can now scan all videos or optimize individual videos against your current settings.', 'sidecar-video-optimizer' ),
+						__( 'Optimization history cleared (%d video(s) reset to Not Yet Processed). No video files, poster images, or posts were deleted. You can now queue all videos or optimize individual videos against your current settings.', 'sidecar-video-optimizer' ),
 						(int) $cleared_count
 					)
 				) .
@@ -992,10 +806,7 @@ class SVOPT_Admin_Settings {
 			return;
 		}
 
-		$this->meta_sync->maybe_flush_queue_now();
-
 		$paths     = svopt_get_upload_paths();
-		$config_ok = file_exists( $paths['config_file'] );
 		$sidecar   = $this->meta_sync->get_sidecar_status();
 		$stats     = $this->meta_sync->get_library_stats();
 		$last_sync = get_option( SVOPT_Meta_Sync::LAST_SYNC_OPTION, array() );
@@ -1028,79 +839,81 @@ class SVOPT_Admin_Settings {
 		}
 
 		$settings       = svopt_get_settings();
-		$is_remote      = ( 'remote' === ( $settings['mode'] ?? 'local' ) );
+		$mode           = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$is_remote      = ( 'remote' === $mode );
 		$flashed_secret = '';
-		$has_secret     = false;
-		if ( $is_remote ) {
-			$flash_key = 'svopt_flash_secret_' . get_current_user_id();
-			$flash_val = get_transient( $flash_key );
-			if ( is_string( $flash_val ) && '' !== $flash_val ) {
-				delete_transient( $flash_key );
-				$flashed_secret = $flash_val;
-			}
-			$existing_secret = SVOPT_Remote_API::get_secret();
-			if ( '' === $existing_secret ) {
-				$flashed_secret = SVOPT_Remote_API::ensure_secret();
-				$has_secret     = ( '' !== $flashed_secret );
-			} else {
-				$has_secret = true;
-			}
+		$flash_key      = 'svopt_flash_secret_' . get_current_user_id();
+		$flash_val      = get_transient( $flash_key );
+		if ( is_string( $flash_val ) && '' !== $flash_val ) {
+			delete_transient( $flash_key );
+			$flashed_secret = $flash_val;
 		}
-		$state          = (string) ( $sidecar['state'] ?? 'offline' );
-		$current_file   = (string) ( $sidecar['current_file'] ?? '' );
+		$existing_secret = SVOPT_Remote_API::get_secret();
+		if ( '' === $existing_secret ) {
+			$flashed_secret = SVOPT_Remote_API::ensure_secret();
+			$has_secret     = ( '' !== $flashed_secret );
+		} else {
+			$has_secret = true;
+		}
+
+		$state         = (string) ( $sidecar['state'] ?? 'offline' );
+		$current_file  = (string) ( $sidecar['current_file'] ?? '' );
 		$encoder_label = ! empty( $sidecar['hw_accel_label'] )
 			? (string) $sidecar['hw_accel_label']
 			: ( ! empty( $sidecar['vaapi_available'] ) ? __( 'VAAPI GPU', 'sidecar-video-optimizer' ) : __( 'CPU libx264', 'sidecar-video-optimizer' ) );
-		$heartbeat_age  = $sidecar['heartbeat_age'];
-		$last_error     = (string) ( $sidecar['last_error'] ?? '' );
-		$scan_requested = ! empty( $sidecar['scan_requested'] );
+		$heartbeat_age = $sidecar['heartbeat_age'];
+		$last_error    = (string) ( $sidecar['last_error'] ?? '' );
+		$mode_mismatch = ! empty( $sidecar['mode_mismatch'] );
+		$worker_mode   = (string) ( $sidecar['worker_mode'] ?? '' );
+		$mismatch_msg  = $mode_mismatch
+			? sprintf(
+				/* translators: 1: WordPress operating mode (local/remote), 2: connected container mode (local/remote) */
+				__( 'Mode mismatch: WordPress is set to MODE=%1$s while the connected Docker container is running MODE=%2$s. Jobs will not be claimed until both match.', 'sidecar-video-optimizer' ),
+				$mode,
+				$worker_mode
+			)
+			: '';
 
 		if ( 'processing' === $state ) {
 			$banner_headline = '' !== $current_file
 				? sprintf(
 					/* translators: %s: relative file path */
-					__( 'Sidecar Working — Processing %s', 'sidecar-video-optimizer' ),
+					__( 'Worker Processing — %s', 'sidecar-video-optimizer' ),
 					$current_file
 				)
-				: __( 'Sidecar Working — Transcoding video…', 'sidecar-video-optimizer' );
-		} elseif ( 'scanning' === $state ) {
-			$banner_headline = __( 'Sidecar Scanning /uploads for unprocessed videos…', 'sidecar-video-optimizer' );
+				: __( 'Worker Processing — Transcoding video…', 'sidecar-video-optimizer' );
 		} elseif ( 'paused' === $state ) {
-			$banner_headline = __( 'Sidecar Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
+			$banner_headline = __( 'Worker Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
 		} elseif ( 'idle' === $state ) {
 			$banner_headline = $is_remote
 				? __( 'Remote Worker Online — Polling WordPress queue', 'sidecar-video-optimizer' )
-				: __( 'Sidecar Online — Watching /uploads for new videos', 'sidecar-video-optimizer' );
+				: __( 'Local Sidecar Online — Polling WordPress queue', 'sidecar-video-optimizer' );
 		} else {
 			$banner_headline = $is_remote
 				? __( 'Remote Worker Offline — Not responding', 'sidecar-video-optimizer' )
-				: __( 'Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
+				: __( 'Local Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
 		}
 
 		if ( 'offline' !== $state ) {
 			$banner_subline = $is_remote
-				? __( 'Connected to remote worker over HTTPS/REST', 'sidecar-video-optimizer' )
-				: __( 'Connected to sidecar container', 'sidecar-video-optimizer' );
+				? __( 'Connected over REST · Pull/push transfer over HTTPS', 'sidecar-video-optimizer' )
+				: __( 'Connected over REST · Direct /uploads access (zero HTTP file transfer)', 'sidecar-video-optimizer' );
 		} elseif ( null !== $heartbeat_age ) {
 			$banner_subline = $is_remote
 				? sprintf(
 					/* translators: %s: elapsed time since remote worker was last seen */
-					__( 'Last seen %s ago — ensure the remote worker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
+					__( 'Last seen %s ago — ensure the Docker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
 					$this->format_elapsed_duration( (int) $heartbeat_age )
 				)
 				: sprintf(
-					/* translators: %s: elapsed time since sidecar was last seen */
-					__( 'Last seen %s ago — ensure the sidecar container is running and sharing /uploads.', 'sidecar-video-optimizer' ),
+					/* translators: %s: elapsed time since local sidecar was last seen */
+					__( 'Last seen %s ago — ensure the Docker container is running with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
 					$this->format_elapsed_duration( (int) $heartbeat_age )
 				);
 		} else {
 			$banner_subline = $is_remote
-				? __( 'Start your remote Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).', 'sidecar-video-optimizer' )
-				: __( 'Ensure the sidecar container is running and sharing the /uploads volume.', 'sidecar-video-optimizer' );
-		}
-
-		if ( $scan_requested && 'scanning' !== $state ) {
-			$banner_subline .= ' · ' . __( 'Scan queued…', 'sidecar-video-optimizer' );
+				? __( 'Start your Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).', 'sidecar-video-optimizer' )
+				: __( 'Start your Docker sidecar with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).', 'sidecar-video-optimizer' );
 		}
 
 		$failed_count = isset( $stats['failed_count'] ) ? (int) $stats['failed_count'] : 0;
@@ -1165,6 +978,10 @@ class SVOPT_Admin_Settings {
 				</div>
 			</div>
 
+			<div id="svopt-mode-mismatch" class="notice notice-error inline svopt-inline-error"<?php echo '' === $mismatch_msg ? ' hidden' : ''; ?>>
+				<p><?php echo '' !== $mismatch_msg ? esc_html( $mismatch_msg ) : ''; ?></p>
+			</div>
+
 			<div id="svopt-last-error" class="notice notice-warning inline svopt-inline-error"<?php echo '' === $last_error ? ' hidden' : ''; ?>>
 				<p><?php echo '' !== $last_error ? esc_html( $last_error ) : ''; ?></p>
 			</div>
@@ -1201,10 +1018,10 @@ class SVOPT_Admin_Settings {
 					<tbody>
 						<tr>
 							<td><strong><?php esc_html_e( 'Deployment Mode', 'sidecar-video-optimizer' ); ?></strong></td>
-							<td><?php echo $is_remote ? esc_html__( 'Remote Worker (Pull over REST)', 'sidecar-video-optimizer' ) : esc_html__( 'Local Sidecar (Shared /uploads)', 'sidecar-video-optimizer' ); ?></td>
+							<td><?php echo $is_remote ? esc_html__( 'Remote Worker (REST Queue + HTTPS Transfer)', 'sidecar-video-optimizer' ) : esc_html__( 'Local Sidecar (REST Queue + Direct /uploads)', 'sidecar-video-optimizer' ); ?></td>
 						</tr>
 						<tr>
-							<td><strong><?php esc_html_e( 'Sidecar Container', 'sidecar-video-optimizer' ); ?></strong></td>
+							<td><strong><?php esc_html_e( 'Worker Container', 'sidecar-video-optimizer' ); ?></strong></td>
 							<td id="svopt-row-sidecar"><?php echo esc_html( $this->format_sidecar_state_label( $state ) . ' · ' . $encoder_label ); ?></td>
 						</tr>
 						<tr>
@@ -1231,14 +1048,8 @@ class SVOPT_Admin_Settings {
 							<td><strong><?php esc_html_e( 'Uploads Directory', 'sidecar-video-optimizer' ); ?></strong></td>
 							<td id="svopt-row-uploads"><code><?php echo esc_html( $paths['basedir'] ); ?></code> (<?php echo wp_is_writable( $paths['basedir'] ) ? esc_html__( 'Writable', 'sidecar-video-optimizer' ) : esc_html__( 'Not Writable', 'sidecar-video-optimizer' ); ?>)</td>
 						</tr>
-						<?php if ( ! $is_remote ) : ?>
-							<tr>
-								<td><strong><?php esc_html_e( 'Sidecar Config File', 'sidecar-video-optimizer' ); ?></strong></td>
-								<td id="svopt-row-config"><code><?php echo esc_html( '.svopt/' . basename( $paths['config_file'] ) ); ?></code> — <?php echo $config_ok ? esc_html__( 'Present', 'sidecar-video-optimizer' ) : esc_html__( 'Missing (save settings to generate)', 'sidecar-video-optimizer' ); ?></td>
-							</tr>
-						<?php endif; ?>
 						<tr>
-							<td><strong><?php echo $is_remote ? esc_html__( 'Pending Remote Worker Jobs', 'sidecar-video-optimizer' ) : esc_html__( 'Completed Jobs Awaiting WP Sync', 'sidecar-video-optimizer' ); ?></strong></td>
+							<td><strong><?php esc_html_e( 'Pending Worker Jobs', 'sidecar-video-optimizer' ); ?></strong></td>
 							<td id="svopt-row-sync-queue"><?php echo esc_html( (string) (int) $stats['sync_queue_count'] ); ?></td>
 						</tr>
 						<tr>
@@ -1252,22 +1063,14 @@ class SVOPT_Admin_Settings {
 					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="svopt-action-form">
 						<input type="hidden" name="action" value="svopt_trigger_scan" />
 						<?php wp_nonce_field( 'svopt_trigger_scan_action' ); ?>
-						<?php submit_button( $is_remote ? __( 'Queue All Unprocessed Videos', 'sidecar-video-optimizer' ) : __( 'Scan & Optimize Unprocessed Videos', 'sidecar-video-optimizer' ), 'primary', 'submit', false ); ?>
+						<?php submit_button( __( 'Queue All Unprocessed Videos', 'sidecar-video-optimizer' ), 'primary', 'submit', false ); ?>
 					</form>
 
-					<?php if ( ! $is_remote ) : ?>
-						<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="svopt-action-form">
-							<input type="hidden" name="action" value="svopt_process_queue" />
-							<?php wp_nonce_field( 'svopt_process_queue_action' ); ?>
-							<?php submit_button( __( 'Process Sync Queue Now', 'sidecar-video-optimizer' ), 'secondary', 'submit', false ); ?>
-						</form>
-					<?php else : ?>
-						<form id="svopt-retry-failed-form" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="svopt-action-form"<?php echo $failed_count <= 0 ? ' hidden' : ''; ?>>
-							<input type="hidden" name="action" value="svopt_retry_failed" />
-							<?php wp_nonce_field( 'svopt_retry_failed_action' ); ?>
-							<?php submit_button( __( 'Retry Failed Jobs', 'sidecar-video-optimizer' ), 'secondary', 'submit', false ); ?>
-						</form>
-					<?php endif; ?>
+					<form id="svopt-retry-failed-form" method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="svopt-action-form"<?php echo $failed_count <= 0 ? ' hidden' : ''; ?>>
+						<input type="hidden" name="action" value="svopt_retry_failed" />
+						<?php wp_nonce_field( 'svopt_retry_failed_action' ); ?>
+						<?php submit_button( __( 'Retry Failed Jobs', 'sidecar-video-optimizer' ), 'secondary', 'submit', false ); ?>
+					</form>
 
 					<span id="svopt-live-indicator" class="svopt-live-indicator"><?php esc_html_e( 'Live auto-refresh active', 'sidecar-video-optimizer' ); ?></span>
 				</div>
@@ -1291,9 +1094,7 @@ class SVOPT_Admin_Settings {
 				</div>
 			</div>
 
-			<?php if ( $is_remote ) : ?>
-				<?php $this->render_remote_connection_card( $flashed_secret, $has_secret, ! empty( $settings['allow_insecure_http'] ) ); ?>
-			<?php endif; ?>
+			<?php $this->render_worker_connection_card( $mode, $flashed_secret, $has_secret, ! empty( $settings['allow_insecure_http'] ) ); ?>
 
 			<?php $total_videos = isset( $stats['total_videos'] ) ? (int) $stats['total_videos'] : 0; ?>
 			<div class="card svopt-recent-card">
@@ -1615,7 +1416,7 @@ class SVOPT_Admin_Settings {
 				<span class="svopt-mode-copy">
 					<strong><?php esc_html_e( 'Local Sidecar (Shared /uploads volume — Recommended when possible)', 'sidecar-video-optimizer' ); ?></strong>
 					<span class="description svopt-mode-desc">
-						<?php esc_html_e( 'WordPress and Docker run on the same host and share /uploads. Zero network transfer, fastest turnaround, and zero hosting bandwidth consumption.', 'sidecar-video-optimizer' ); ?>
+						<?php esc_html_e( 'WordPress and Docker run on the same host and share /uploads. The worker coordinates jobs over the authenticated REST API and reads/writes video files directly on disk — zero HTTP video transfer, zero state files in uploads, fastest turnaround, and zero hosting bandwidth consumption.', 'sidecar-video-optimizer' ); ?>
 					</span>
 				</span>
 			</label>
@@ -1634,37 +1435,57 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Render Remote Worker connection credentials and copyable Docker Compose example.
+	 * Render Worker Connection credentials and mode-tailored Docker Compose example for both Local and Remote modes.
 	 *
 	 * The shared secret value is rendered only once immediately after initial generation or regeneration.
 	 *
+	 * @param string $mode                Active operating mode ('local' or 'remote').
 	 * @param string $flashed_secret      Newly generated secret to display once (or empty when already persisted).
 	 * @param bool   $has_secret          Whether a secret is currently configured.
 	 * @param bool   $allow_insecure_http Whether HTTP is allowed.
 	 */
-	private function render_remote_connection_card( $flashed_secret, $has_secret, $allow_insecure_http ) {
-		$site_url = untrailingslashit( home_url() );
-		$compose  = "services:\n"
+	private function render_worker_connection_card( $mode, $flashed_secret, $has_secret, $allow_insecure_http ) {
+		$is_remote = ( 'remote' === $mode );
+		$site_url  = untrailingslashit( home_url() );
+
+		$compose = "services:\n"
 			. "  sidecar-video-optimizer:\n"
 			. "    image: ghcr.io/erbros/sidecar-video-optimizer:latest\n"
 			. "    restart: unless-stopped\n"
 			. "    devices:\n"
-			. "      - /dev/dri:/dev/dri # Remove on CPU-only / ARM64 / NVIDIA-only hosts\n"
-			. "    environment:\n"
-			. "      MODE: remote\n"
-			. "      WP_URL: " . $site_url . "\n"
+			. "      - /dev/dri:/dev/dri # Remove on CPU-only / ARM64 / NVIDIA-only hosts\n";
+
+		if ( ! $is_remote ) {
+			$compose .= "    volumes:\n"
+				. "      - /path/to/wp-content/uploads:/uploads\n";
+		}
+
+		$compose .= "    environment:\n"
+			. '      MODE: ' . ( $is_remote ? 'remote' : 'local' ) . "\n"
+			. '      WP_URL: ' . $site_url . ( $is_remote ? '' : ' # Or internal Docker URL like http://wordpress' ) . "\n"
 			. "      WP_SECRET: \${WP_SECRET}\n";
+
 		if ( $allow_insecure_http ) {
 			$compose .= "      ALLOW_INSECURE_HTTP: \"true\"\n";
 		}
-		$compose .= "      # Optional extra WordPress sites sharing this worker:\n"
-			. "      # WP_SITE_1_URL: https://second-site.example\n"
-			. "      # WP_SITE_1_SECRET: \${WP_SITE_1_SECRET}\n";
+
+		if ( $is_remote ) {
+			$compose .= "      # Optional extra WordPress sites sharing this worker:\n"
+				. "      # WP_SITE_1_URL: https://second-site.example\n"
+				. "      # WP_SITE_1_SECRET: \${WP_SITE_1_SECRET}\n";
+		}
+
+		$card_title = $is_remote
+			? __( 'Remote Worker Connection', 'sidecar-video-optimizer' )
+			: __( 'Local Sidecar Connection', 'sidecar-video-optimizer' );
+		$card_desc  = $is_remote
+			? __( 'Connect your remote Docker worker using the URL and shared 256-bit HMAC secret below. Store the secret in a .env file or secrets manager rather than committing it to Git.', 'sidecar-video-optimizer' )
+			: __( 'Connect your local Docker sidecar using the URL and shared 256-bit HMAC secret below while mounting your WordPress uploads directory at /uploads. Zero video bytes are transferred over HTTP. If connecting over an internal Docker HTTP URL such as http://wordpress, enable "Allow HTTP for Worker Connections" in Deployment Mode below.', 'sidecar-video-optimizer' );
 		?>
 		<div class="card svopt-remote-card">
-			<h2 class="title"><?php esc_html_e( 'Remote Worker Connection', 'sidecar-video-optimizer' ); ?></h2>
+			<h2 class="title"><?php echo esc_html( $card_title ); ?></h2>
 			<p class="description">
-				<?php esc_html_e( 'Connect your remote Docker worker using the URL and shared 256-bit HMAC secret below. Store the secret in a .env file or secrets manager rather than committing it to Git.', 'sidecar-video-optimizer' ); ?>
+				<?php echo esc_html( $card_desc ); ?>
 			</p>
 
 			<table class="form-table svopt-remote-table">
@@ -1704,7 +1525,7 @@ class SVOPT_Admin_Settings {
 								class="svopt-regenerate-form"
 								<?php
 								if ( $has_secret ) {
-									echo 'data-svopt-confirm="' . esc_attr__( 'Generate a new remote worker secret? If you generate a new secret, the previous one is permanently invalidated and existing workers must be updated.', 'sidecar-video-optimizer' ) . '"';
+									echo 'data-svopt-confirm="' . esc_attr__( 'Generate a new worker secret? If you generate a new secret, the previous one is permanently invalidated and existing workers must be updated.', 'sidecar-video-optimizer' ) . '"';
 								}
 								?>
 							>
@@ -1720,7 +1541,7 @@ class SVOPT_Admin_Settings {
 					<tr>
 						<th scope="row"><label for="svopt-remote-compose"><?php esc_html_e( 'Docker Compose Snippet', 'sidecar-video-optimizer' ); ?></label></th>
 						<td>
-							<textarea id="svopt-remote-compose" class="large-text code svopt-compose-snippet" rows="11" readonly><?php echo esc_textarea( $compose ); ?></textarea>
+							<textarea id="svopt-remote-compose" class="large-text code svopt-compose-snippet" rows="<?php echo $is_remote ? '12' : '11'; ?>" readonly><?php echo esc_textarea( $compose ); ?></textarea>
 							<p>
 								<button type="button" class="button svopt-copy-btn" data-svopt-copy-target="svopt-remote-compose"><?php esc_html_e( 'Copy Compose Snippet', 'sidecar-video-optimizer' ); ?></button>
 							</p>

@@ -1,6 +1,6 @@
 <?php
 /**
- * Metadata sync: processes .svopt/queue, updates attachment metadata, cache-busting, and post content.
+ * Metadata sync: updates attachment metadata, cache-busting, posters, and housekeeping for completed worker jobs.
  *
  * @package SidecarVideoOptimizer
  */
@@ -14,12 +14,6 @@ class SVOPT_Meta_Sync {
 	const LAST_SYNC_OPTION  = 'svopt_last_sync_stats';
 	const CACHE_GROUP       = 'svopt_attachment_lookup';
 	const STATS_CACHE_GROUP = 'svopt_library_stats';
-	const MAX_ATTEMPTS               = 5;
-	const LOCK_STALE_SEC             = 120;
-	const AUTO_REQUEUE_GRACE_SEC     = 60;
-	const AUTO_REQUEUE_POST_BOOT_SEC = 10;
-	const AUTO_REQUEUE_RETRY_SEC     = 180;
-	const MAX_AUTO_REQUEUE_ATTEMPTS  = 3;
 
 	/**
 	 * Poster manager instance.
@@ -29,7 +23,7 @@ class SVOPT_Meta_Sync {
 	private $poster_manager;
 
 	/**
-	 * Optional remote job queue instance.
+	 * Optional worker job queue instance.
 	 *
 	 * @var SVOPT_Job_Queue|null
 	 */
@@ -47,11 +41,10 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Register cron, admin, URL, cache, and content hooks.
+	 * Register cron, cache, URL, and content hooks.
 	 */
 	public function init() {
 		add_action( SVOPT_CRON_HOOK, array( $this, 'run_scheduled_sync' ) );
-		add_action( 'admin_init', array( $this, 'maybe_process_queue_on_admin' ) );
 		add_action( 'delete_attachment', array( $this, 'invalidate_attachment_cache' ) );
 		add_filter( 'wp_video_shortcode', array( $this, 'filter_video_shortcode' ), 10, 5 );
 		add_filter( 'render_block_core/video', array( $this, 'filter_video_block_render' ), 10, 2 );
@@ -76,35 +69,50 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Scheduled WP-Cron entrypoint: import finished sidecar jobs, recover stale uploads, and prune temporary data.
+	 * Hourly WP-Cron housekeeping: clean stale remote staging directories, prune old completed jobs, and prune expired nonces.
 	 */
 	public function run_scheduled_sync() {
-		$this->process_queue();
-		$this->maybe_requeue_stale_pending_videos();
-
-		if ( ! get_transient( 'svopt_housekeeping_lock' ) ) {
-			set_transient( 'svopt_housekeeping_lock', 1, HOUR_IN_SECONDS );
-			$this->cleanup_stale_remote_tmp_dirs( 7200 );
-			if ( $this->job_queue ) {
-				$this->job_queue->prune_old_completed_jobs( 30 );
-			}
+		$this->cleanup_stale_remote_tmp_dirs( 7200 );
+		if ( $this->job_queue ) {
+			$this->job_queue->prune_old_completed_jobs( 30 );
+			$this->job_queue->prune_expired_nonces();
 		}
 	}
 
 	/**
-	 * Delete orphaned remote staging subdirectories (.svopt/remote-tmp/job-* and legacy .svopt-remote-tmp/job-*) older than max_age_sec.
+	 * Delete orphaned remote staging subdirectories (uploads/sidecar-video-optimizer/staging/job-* and legacy staging folders) older than max_age_sec.
 	 *
 	 * @param int $max_age_sec Minimum inactivity age in seconds before removal (default 2 hours).
 	 * @return int Number of directories deleted.
 	 */
 	public function cleanup_stale_remote_tmp_dirs( $max_age_sec = 7200 ) {
-		$paths     = svopt_get_upload_paths();
-		$tmp_roots = array_unique(
-			array(
-				$paths['remote_tmp_dir'],
-				$paths['basedir'] . '/.svopt-remote-tmp',
+		$paths = svopt_get_upload_paths();
+		if ( '' === $paths['basedir'] ) {
+			return 0;
+		}
+
+		$tmp_roots = array_values(
+			array_unique(
+				array_filter(
+					array(
+						$paths['remote_tmp_dir'],
+						$paths['basedir'] . '/.svopt/remote-tmp',
+						$paths['basedir'] . '/.svopt-remote-tmp',
+					)
+				)
 			)
 		);
+
+		$has_existing = false;
+		foreach ( $tmp_roots as $root ) {
+			if ( is_dir( $root ) ) {
+				$has_existing = true;
+				break;
+			}
+		}
+		if ( ! $has_existing ) {
+			return 0;
+		}
 
 		$fs = svopt_get_filesystem();
 		if ( ! $fs ) {
@@ -150,49 +158,6 @@ class SVOPT_Meta_Sync {
 		}
 
 		return $removed;
-	}
-
-	/**
-	 * Throttled check in WP Admin so newly finished videos sync promptly without waiting a full cron cycle.
-	 */
-	public function maybe_process_queue_on_admin() {
-		if ( wp_doing_ajax() || wp_doing_cron() ) {
-			return;
-		}
-
-		if ( get_transient( 'svopt_admin_queue_check_lock' ) ) {
-			return;
-		}
-
-		set_transient( 'svopt_admin_queue_check_lock', 1, 10 );
-
-		$paths = svopt_get_upload_paths();
-		if (
-			( file_exists( $paths['queue_file'] ) && wp_filesize( $paths['queue_file'] ) > 0 ) ||
-			file_exists( $paths['processing_file'] )
-		) {
-			$this->process_queue();
-		}
-
-		$this->maybe_requeue_stale_pending_videos();
-	}
-
-	/**
-	 * Flush pending sidecar queue items immediately for live REST status polling.
-	 */
-	public function maybe_flush_queue_now() {
-		if ( get_transient( 'svopt_fast_queue_flush_lock' ) ) {
-			return;
-		}
-
-		$paths = svopt_get_upload_paths();
-		if (
-			( file_exists( $paths['queue_file'] ) && wp_filesize( $paths['queue_file'] ) > 0 ) ||
-			file_exists( $paths['processing_file'] )
-		) {
-			set_transient( 'svopt_fast_queue_flush_lock', 1, 1 );
-			$this->process_queue();
-		}
 	}
 
 	/**
@@ -458,128 +423,6 @@ class SVOPT_Meta_Sync {
 			},
 			$html
 		);
-	}
-
-	/**
-	 * Process pending jobs in .svopt/queue atomically via WP_Filesystem.
-	 *
-	 * @return array<string, int> Summary counts (processed, retried, dropped).
-	 */
-	public function process_queue() {
-		$summary = array(
-			'processed' => 0,
-			'retried'   => 0,
-			'dropped'   => 0,
-		);
-
-		$paths           = svopt_get_upload_paths();
-		$queue_file      = $paths['queue_file'];
-		$processing_file = $paths['processing_file'];
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs ) {
-			return $summary;
-		}
-
-		if ( file_exists( $processing_file ) ) {
-			$age = time() - (int) filemtime( $processing_file );
-			if ( $age < self::LOCK_STALE_SEC ) {
-				return $summary;
-			}
-		} else {
-			if ( ! file_exists( $queue_file ) || 0 === wp_filesize( $queue_file ) ) {
-				return $summary;
-			}
-
-			if ( ! $fs->move( $queue_file, $processing_file, false ) ) {
-				return $summary;
-			}
-
-			// Allow any in-flight line append from the sidecar to flush before reading.
-			usleep( 50000 );
-		}
-
-		$raw_contents = $fs->get_contents( $processing_file );
-		wp_delete_file( $processing_file );
-
-		if ( ! is_string( $raw_contents ) || '' === trim( $raw_contents ) ) {
-			return $summary;
-		}
-
-		$lines      = preg_split( '/\r\n|\r|\n/', trim( $raw_contents ) );
-		$retry_jobs = array();
-
-		foreach ( $lines as $line ) {
-			$line = trim( $line );
-			if ( '' === $line ) {
-				continue;
-			}
-
-			$job = json_decode( $line, true );
-			if ( ! is_array( $job ) || empty( $job['rel_path'] ) ) {
-				$summary['dropped']++;
-				continue;
-			}
-
-			$handled = $this->sync_single_job( $job );
-			if ( true === $handled ) {
-				$summary['processed']++;
-			} else {
-				$attempts = isset( $job['attempts'] ) ? (int) $job['attempts'] + 1 : 1;
-				if ( $attempts < self::MAX_ATTEMPTS ) {
-					$job['attempts'] = $attempts;
-					$retry_jobs[]    = wp_json_encode( $job );
-					$summary['retried']++;
-				} else {
-					$summary['dropped']++;
-				}
-			}
-		}
-
-		if ( ! empty( $retry_jobs ) ) {
-			$this->requeue_lines( $fs, $paths, $retry_jobs );
-		}
-
-		update_option(
-			self::LAST_SYNC_OPTION,
-			array(
-				'timestamp' => current_time( 'mysql', true ),
-				'processed' => $summary['processed'],
-				'retried'   => $summary['retried'],
-				'dropped'   => $summary['dropped'],
-			),
-			false
-		);
-
-		return $summary;
-	}
-
-	/**
-	 * Re-append retryable JSONL lines atomically via WP_Filesystem.
-	 *
-	 * @param WP_Filesystem_Base    $fs    Filesystem instance.
-	 * @param array<string, string> $paths Upload paths.
-	 * @param array<int, string>    $lines JSONL strings.
-	 */
-	private function requeue_lines( WP_Filesystem_Base $fs, $paths, $lines ) {
-		svopt_ensure_state_dir();
-		$queue_file = $paths['queue_file'];
-		$tmp_file   = $paths['state_dir'] . '/queue.tmp';
-
-		$existing = '';
-		if ( file_exists( $queue_file ) && wp_filesize( $queue_file ) > 0 ) {
-			$read = $fs->get_contents( $queue_file );
-			if ( is_string( $read ) && '' !== trim( $read ) ) {
-				$existing = rtrim( $read, "\r\n" ) . "\n";
-			}
-		}
-
-		$payload = $existing . implode( "\n", $lines ) . "\n";
-		if ( $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
-			if ( ! $fs->move( $tmp_file, $queue_file, true ) ) {
-				wp_delete_file( $tmp_file );
-			}
-		}
 	}
 
 	/**
@@ -975,62 +818,27 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Count completed jobs sitting in the queue file waiting for WordPress metadata sync.
+	 * Count pending jobs in the database job queue waiting for the Docker worker.
 	 *
 	 * @return int
 	 */
 	public function get_sync_queue_count() {
-		$settings = svopt_get_settings();
-		if ( 'remote' === ( $settings['mode'] ?? 'local' ) && $this->job_queue ) {
-			return $this->job_queue->get_pending_count();
-		}
-
-		$paths      = svopt_get_upload_paths();
-		$queue_file = $paths['queue_file'];
-
-		if ( ! file_exists( $queue_file ) || wp_filesize( $queue_file ) <= 0 ) {
-			return 0;
-		}
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs ) {
-			return 0;
-		}
-
-		$content = $fs->get_contents( $queue_file );
-		if ( ! is_string( $content ) || '' === trim( $content ) ) {
-			return 0;
-		}
-
-		$lines = preg_split( '/\r\n|\r|\n/', trim( $content ) );
-		if ( ! is_array( $lines ) ) {
-			return 0;
-		}
-
-		$count = 0;
-		foreach ( $lines as $line ) {
-			if ( '' !== trim( $line ) ) {
-				$count++;
-			}
-		}
-
-		return $count;
+		return $this->job_queue ? $this->job_queue->get_pending_count() : 0;
 	}
 
 	/**
-	 * Read the sidecar heartbeat and runtime status file.
+	 * Read live worker heartbeat and runtime status reported over the REST API.
 	 *
 	 * @return array<string, mixed>
 	 */
 	public function get_sidecar_status() {
-		$settings    = svopt_get_settings();
-		$mode        = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-		$paths       = svopt_get_upload_paths();
-		$status_file = $paths['status_file'];
-		$trigger     = $paths['scan_trigger_file'];
+		$settings = svopt_get_settings();
+		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
 
 		$result = array(
 			'mode'                  => $mode,
+			'worker_mode'           => '',
+			'mode_mismatch'         => false,
 			'online'                => false,
 			'state'                 => 'offline',
 			'worker_id'             => '',
@@ -1048,65 +856,27 @@ class SVOPT_Meta_Sync {
 			'last_completed_status' => '',
 			'last_completed_at'     => 0,
 			'last_error'            => '',
-			'scan_requested'        => ( 'local' === $mode ) && file_exists( $trigger ),
 		);
 
-		if ( 'remote' === $mode ) {
-			$data = get_option( SVOPT_Remote_API::STATUS_OPTION, array() );
-			if ( ! is_array( $data ) || empty( $data['updated_at'] ) ) {
-				return $result;
-			}
-
-			$updated_at    = (int) $data['updated_at'];
-			$heartbeat_age = max( 0, time() - $updated_at );
-			$raw_state     = isset( $data['state'] ) ? sanitize_key( (string) $data['state'] ) : 'idle';
-			$online        = ( $heartbeat_age <= 120 ) && ( 'stopped' !== $raw_state );
-
-			$result['online']                = $online;
-			$result['state']                 = $online ? $raw_state : 'offline';
-			$result['worker_id']             = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
-			$result['current_file']          = isset( $data['current_file'] ) ? sanitize_text_field( (string) $data['current_file'] ) : '';
-			$result['current_codec']         = isset( $data['current_codec'] ) ? sanitize_text_field( (string) $data['current_codec'] ) : '';
-			$result['vaapi_available']       = ! empty( $data['vaapi_available'] );
-			$result['vaapi_vendor']          = isset( $data['vaapi_vendor'] ) ? sanitize_key( (string) $data['vaapi_vendor'] ) : 'unknown';
-			$result['nvenc_available']       = ! empty( $data['nvenc_available'] );
-			$result['hw_accel_label']        = $this->resolve_hw_accel_label( $data );
-			$result['vaapi_device']          = isset( $data['vaapi_device'] ) ? sanitize_text_field( (string) $data['vaapi_device'] ) : '';
-			$result['cpu_cores']             = isset( $data['cpu_cores'] ) ? sanitize_text_field( (string) $data['cpu_cores'] ) : '';
-			$result['started_at']            = isset( $data['started_at'] ) ? (int) $data['started_at'] : 0;
-			$result['heartbeat_age']         = $heartbeat_age;
-			$result['last_completed_file']   = isset( $data['last_completed_file'] ) ? sanitize_text_field( (string) $data['last_completed_file'] ) : '';
-			$result['last_completed_status'] = isset( $data['last_completed_status'] ) ? sanitize_text_field( (string) $data['last_completed_status'] ) : '';
-			$result['last_completed_at']     = isset( $data['last_completed_at'] ) ? (int) $data['last_completed_at'] : 0;
-			$result['last_error']            = isset( $data['last_error'] ) ? sanitize_text_field( (string) $data['last_error'] ) : '';
-
+		$data = get_option( SVOPT_Remote_API::STATUS_OPTION, array() );
+		if ( ! is_array( $data ) || empty( $data['updated_at'] ) ) {
 			return $result;
 		}
 
-		if ( ! file_exists( $status_file ) ) {
-			return $result;
+		$updated_at    = (int) $data['updated_at'];
+		$heartbeat_age = max( 0, time() - $updated_at );
+		$raw_state     = isset( $data['state'] ) ? sanitize_key( (string) $data['state'] ) : 'idle';
+		$online        = ( $heartbeat_age <= 120 ) && ( 'stopped' !== $raw_state );
+		$worker_mode   = isset( $data['worker_mode'] ) ? sanitize_key( (string) $data['worker_mode'] ) : '';
+		if ( ! in_array( $worker_mode, array( 'local', 'remote' ), true ) ) {
+			$worker_mode = '';
 		}
-
-		clearstatcache( true, $status_file );
-		$mtime         = (int) filemtime( $status_file );
-		$heartbeat_age = $mtime > 0 ? max( 0, time() - $mtime ) : 999999;
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs ) {
-			return $result;
-		}
-
-		$raw  = $fs->get_contents( $status_file );
-		$data = is_string( $raw ) ? json_decode( $raw, true ) : null;
-		if ( ! is_array( $data ) ) {
-			return $result;
-		}
-
-		$raw_state = isset( $data['state'] ) ? sanitize_key( (string) $data['state'] ) : 'idle';
-		$online    = ( $heartbeat_age <= 45 ) && ( 'stopped' !== $raw_state );
 
 		$result['online']                = $online;
 		$result['state']                 = $online ? $raw_state : 'offline';
+		$result['worker_mode']           = $worker_mode;
+		$result['mode_mismatch']         = ( $online && '' !== $worker_mode && $worker_mode !== $mode );
+		$result['worker_id']             = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
 		$result['current_file']          = isset( $data['current_file'] ) ? sanitize_text_field( (string) $data['current_file'] ) : '';
 		$result['current_codec']         = isset( $data['current_codec'] ) ? sanitize_text_field( (string) $data['current_codec'] ) : '';
 		$result['vaapi_available']       = ! empty( $data['vaapi_available'] );
@@ -1384,304 +1154,6 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
-	 * Return relative paths for video attachments in the Media Library without an optimization version tag.
-	 *
-	 * @return array<int, string>
-	 */
-	public function get_unprocessed_video_rel_paths() {
-		$cached = wp_cache_get( 'unprocessed_paths', self::STATS_CACHE_GROUP );
-		if ( is_array( $cached ) ) {
-			return $cached;
-		}
-
-		global $wpdb;
-
-		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
-
-		// Fetch unoptimized video relative paths so manual sidecar scans target them directly; cached via wp_cache_set.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
-		$rows = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT pm_file.meta_value
-				 FROM {$wpdb->posts} p
-				 INNER JOIN {$wpdb->postmeta} pm_file ON (p.ID = pm_file.post_id AND pm_file.meta_key = '_wp_attached_file')
-				 LEFT JOIN {$wpdb->postmeta} pm_ver ON (p.ID = pm_ver.post_id AND pm_ver.meta_key = '_svopt_opt_ver')
-				 WHERE p.post_type = 'attachment'
-				   AND p.post_mime_type LIKE %s
-				   AND p.post_status <> 'trash'
-				   AND pm_file.meta_value IS NOT NULL
-				   AND pm_file.meta_value <> ''
-				   AND (pm_ver.meta_value IS NULL OR pm_ver.meta_value = '')
-				 ORDER BY p.ID DESC",
-				$video_mime_like
-			)
-		);
-
-		$paths = array();
-		if ( is_array( $rows ) ) {
-			foreach ( $rows as $rel ) {
-				$clean = ltrim( str_replace( '\\', '/', (string) $rel ), '/' );
-				if ( '' !== $clean ) {
-					$paths[] = $clean;
-				}
-			}
-		}
-
-		$paths = array_values( array_unique( $paths ) );
-		wp_cache_set( 'unprocessed_paths', $paths, self::STATS_CACHE_GROUP, 10 );
-
-		return $paths;
-	}
-
-	/**
-	 * Automatically requeue newly uploaded pending videos missed during sidecar downtime via targeted scan.
-	 *
-	 * @return int Number of pending video attachments queued for targeted recovery.
-	 */
-	public function maybe_requeue_stale_pending_videos() {
-		$settings = svopt_get_settings();
-		if ( empty( $settings['enabled'] ) || 'remote' === ( $settings['mode'] ?? 'local' ) ) {
-			return 0;
-		}
-
-		if ( get_transient( 'svopt_auto_requeue_lock' ) ) {
-			return 0;
-		}
-		set_transient( 'svopt_auto_requeue_lock', 1, 15 );
-
-		$paths = svopt_get_upload_paths();
-		if ( file_exists( $paths['scan_trigger_file'] ) ) {
-			return 0;
-		}
-
-		if (
-			( file_exists( $paths['queue_file'] ) && wp_filesize( $paths['queue_file'] ) > 0 ) ||
-			file_exists( $paths['processing_file'] )
-		) {
-			return 0;
-		}
-
-		$sidecar = $this->get_sidecar_status();
-		if ( empty( $sidecar['online'] ) || 'idle' !== $sidecar['state'] ) {
-			return 0;
-		}
-
-		global $wpdb;
-
-		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
-
-		// Query pending video attachments missing optimization version so reboot-missed uploads can be targeted cleanly without caching stale meta state.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$rows = $wpdb->get_results(
-			$wpdb->prepare(
-				"SELECT
-					p.ID,
-					p.post_date_gmt,
-					pm_file.meta_value AS rel_path,
-					pm_queued.meta_value AS queued_at,
-					pm_attempts.meta_value AS requeue_attempts,
-					pm_last_requeue.meta_value AS last_requeue_at
-				 FROM {$wpdb->posts} p
-				 INNER JOIN {$wpdb->postmeta} pm_file ON (p.ID = pm_file.post_id AND pm_file.meta_key = '_wp_attached_file')
-				 INNER JOIN {$wpdb->postmeta} pm_status ON (p.ID = pm_status.post_id AND pm_status.meta_key = '_svopt_opt_status' AND pm_status.meta_value = 'pending')
-				 LEFT JOIN {$wpdb->postmeta} pm_ver ON (p.ID = pm_ver.post_id AND pm_ver.meta_key = '_svopt_opt_ver')
-				 LEFT JOIN {$wpdb->postmeta} pm_queued ON (p.ID = pm_queued.post_id AND pm_queued.meta_key = '_svopt_opt_queued_at')
-				 LEFT JOIN {$wpdb->postmeta} pm_attempts ON (p.ID = pm_attempts.post_id AND pm_attempts.meta_key = '_svopt_requeue_attempts')
-				 LEFT JOIN {$wpdb->postmeta} pm_last_requeue ON (p.ID = pm_last_requeue.post_id AND pm_last_requeue.meta_key = '_svopt_last_requeue_at')
-				 WHERE p.post_type = 'attachment'
-				   AND p.post_mime_type LIKE %s
-				   AND p.post_status <> 'trash'
-				   AND pm_file.meta_value IS NOT NULL
-				   AND pm_file.meta_value <> ''
-				   AND (pm_ver.meta_value IS NULL OR pm_ver.meta_value = '')
-				 ORDER BY p.ID ASC
-				 LIMIT 50",
-				$video_mime_like
-			),
-			ARRAY_A
-		);
-
-		if ( ! is_array( $rows ) || empty( $rows ) ) {
-			return 0;
-		}
-
-		$now                = time();
-		$sidecar_started_at = isset( $sidecar['started_at'] ) ? (int) $sidecar['started_at'] : 0;
-		$eligible           = array();
-
-		foreach ( $rows as $row ) {
-			$vid              = isset( $row['ID'] ) ? (int) $row['ID'] : 0;
-			$attempts         = isset( $row['requeue_attempts'] ) ? (int) $row['requeue_attempts'] : 0;
-			$last_requeue_at  = isset( $row['last_requeue_at'] ) ? (int) $row['last_requeue_at'] : 0;
-
-			if ( $vid <= 0 || $attempts >= self::MAX_AUTO_REQUEUE_ATTEMPTS ) {
-				continue;
-			}
-			if ( $last_requeue_at > 0 && ( $now - $last_requeue_at ) < self::AUTO_REQUEUE_RETRY_SEC ) {
-				continue;
-			}
-
-			$queued_at = isset( $row['queued_at'] ) ? (int) $row['queued_at'] : 0;
-			if ( $queued_at <= 0 && ! empty( $row['post_date_gmt'] ) ) {
-				$parsed_ts = strtotime( (string) $row['post_date_gmt'] . ' UTC' );
-				$queued_at = $parsed_ts ? (int) $parsed_ts : 0;
-			}
-
-			$uploaded_before_boot = ( $sidecar_started_at > 0 && $queued_at > 0 && $sidecar_started_at >= ( $queued_at + 2 ) );
-			$min_age              = $uploaded_before_boot ? self::AUTO_REQUEUE_POST_BOOT_SEC : self::AUTO_REQUEUE_GRACE_SEC;
-
-			if ( $queued_at > 0 && ( $now - $queued_at ) < $min_age ) {
-				continue;
-			}
-
-			$rel_path = ltrim( str_replace( '\\', '/', (string) $row['rel_path'] ), '/' );
-			if ( '' === $rel_path || '' === svopt_resolve_upload_path( $rel_path, true ) ) {
-				continue;
-			}
-
-			$eligible[ $vid ] = array(
-				'rel_path' => $rel_path,
-				'attempts' => $attempts,
-			);
-		}
-
-		if ( empty( $eligible ) ) {
-			return 0;
-		}
-
-		if ( ! svopt_ensure_state_dir() ) {
-			return 0;
-		}
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs || ! wp_is_writable( $paths['state_dir'] ) ) {
-			return 0;
-		}
-
-		$rel_paths = array();
-		foreach ( $eligible as $item ) {
-			$rel_paths[] = $item['rel_path'];
-		}
-		$rel_paths = array_values( array_unique( $rel_paths ) );
-
-		$lines = array_merge(
-			array(
-				'# svopt-mode: targeted',
-				'# auto-requeue ' . gmdate( 'c' ),
-			),
-			$rel_paths
-		);
-		$payload = implode( "\n", $lines ) . "\n";
-
-		$trigger_file = $paths['scan_trigger_file'];
-		$tmp_file     = $trigger_file . '.tmp';
-
-		if ( ! $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
-			return 0;
-		}
-
-		if ( ! $fs->move( $tmp_file, $trigger_file, true ) ) {
-			wp_delete_file( $tmp_file );
-			return 0;
-		}
-
-		foreach ( $eligible as $vid => $item ) {
-			update_post_meta( $vid, '_svopt_requeue_attempts', (string) ( $item['attempts'] + 1 ) );
-			update_post_meta( $vid, '_svopt_last_requeue_at', (string) $now );
-		}
-
-		return count( $eligible );
-	}
-
-	/**
-	 * Atomically write .svopt/scan targeting all currently unprocessed Media Library videos.
-	 *
-	 * @return array<string, mixed> Associative array with 'ok' (bool) and 'count' (int).
-	 */
-	public function trigger_local_scan() {
-		svopt_ensure_state_dir();
-		$paths         = svopt_get_upload_paths();
-		$trigger_file  = $paths['scan_trigger_file'];
-		$tmp_file      = $trigger_file . '.tmp';
-		$fs            = svopt_get_filesystem();
-		$paths_to_scan = $this->get_unprocessed_video_rel_paths();
-
-		$lines = array( '# scan requested ' . gmdate( 'c' ) );
-		foreach ( $paths_to_scan as $rel_path ) {
-			$clean = ltrim( str_replace( '\\', '/', (string) $rel_path ), '/' );
-			if ( '' !== $clean && false === strpos( $clean, '..' ) ) {
-				$lines[] = $clean;
-			}
-		}
-		$payload = implode( "\n", $lines ) . "\n";
-
-		$written = false;
-		if ( $fs && wp_is_writable( $paths['state_dir'] ) ) {
-			if ( $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
-				if ( $fs->move( $tmp_file, $trigger_file, true ) ) {
-					$written = true;
-				} else {
-					wp_delete_file( $tmp_file );
-				}
-			}
-		}
-
-		return array(
-			'ok'    => $written,
-			'count' => count( $lines ) - 1,
-		);
-	}
-
-	/**
-	 * Clear local auto-requeue retry counters on unprocessed video attachments so they can be re-scanned cleanly.
-	 *
-	 * @return int Number of attachments reset.
-	 */
-	public function reset_local_retry_counters() {
-		global $wpdb;
-
-		$video_mime_like = $wpdb->esc_like( 'video/' ) . '%';
-
-		// Find unprocessed video attachments with local retry or error metadata so they can be cleanly re-queued.
-		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
-		$ids = $wpdb->get_col(
-			$wpdb->prepare(
-				"SELECT DISTINCT p.ID
-				 FROM {$wpdb->posts} p
-				 INNER JOIN {$wpdb->postmeta} pm_req ON (p.ID = pm_req.post_id AND pm_req.meta_key IN ('_svopt_requeue_attempts', '_svopt_last_requeue_at', '_svopt_last_error'))
-				 LEFT JOIN {$wpdb->postmeta} pm_ver ON (p.ID = pm_ver.post_id AND pm_ver.meta_key = '_svopt_opt_ver')
-				 WHERE p.post_type = 'attachment'
-				   AND p.post_mime_type LIKE %s
-				   AND p.post_status <> 'trash'
-				   AND (pm_ver.meta_value IS NULL OR pm_ver.meta_value = '')",
-				$video_mime_like
-			)
-		);
-
-		if ( ! is_array( $ids ) || empty( $ids ) ) {
-			return 0;
-		}
-
-		$count = 0;
-		foreach ( $ids as $vid ) {
-			$vid = (int) $vid;
-			if ( $vid <= 0 ) {
-				continue;
-			}
-			delete_post_meta( $vid, '_svopt_requeue_attempts' );
-			delete_post_meta( $vid, '_svopt_last_requeue_at' );
-			delete_post_meta( $vid, '_svopt_last_error' );
-			update_post_meta( $vid, '_svopt_opt_status', 'pending' );
-			$count++;
-		}
-
-		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
-		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
-
-		return $count;
-	}
-
-	/**
 	 * Queue a single video attachment for optimization or force re-check against current settings.
 	 *
 	 * @param int  $attachment_id Video attachment ID.
@@ -1737,7 +1209,6 @@ class SVOPT_Meta_Sync {
 				update_post_meta( $attachment_id, '_svopt_prev_status', 'fast_path' === $existing_status ? 'fast_path' : 'transcoded' );
 			}
 			delete_post_meta( $attachment_id, '_svopt_opt_ver' );
-			$this->remove_processed_log_entry( $rel_path );
 		} elseif ( '' !== (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true ) ) {
 			return new WP_Error(
 				'svopt_already_optimized',
@@ -1752,24 +1223,14 @@ class SVOPT_Meta_Sync {
 		update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
 		update_post_meta( $attachment_id, '_svopt_opt_queued_at', (string) time() );
 
-		$mode = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-		if ( 'remote' === $mode ) {
-			$job_id = $this->job_queue ? $this->job_queue->enqueue_attachment( $attachment_id, $rel_path, true ) : 0;
-			if ( $job_id <= 0 ) {
-				return new WP_Error(
-					'svopt_queue_failed',
-					__( 'Could not enqueue video into the remote worker queue.', 'sidecar-video-optimizer' ),
-					array( 'status' => 500 )
-				);
-			}
-		} else {
-			if ( ! $this->append_targeted_local_scan_path( $rel_path ) ) {
-				return new WP_Error(
-					'svopt_scan_write_failed',
-					__( 'Could not write the scan request to /uploads/.svopt/scan. Check uploads permissions.', 'sidecar-video-optimizer' ),
-					array( 'status' => 500 )
-				);
-			}
+		$mode   = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$job_id = $this->job_queue ? $this->job_queue->enqueue_attachment( $attachment_id, $rel_path, true ) : 0;
+		if ( $job_id <= 0 ) {
+			return new WP_Error(
+				'svopt_queue_failed',
+				__( 'Could not enqueue video into the worker job queue.', 'sidecar-video-optimizer' ),
+				array( 'status' => 500 )
+			);
 		}
 
 		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
@@ -1785,137 +1246,6 @@ class SVOPT_Meta_Sync {
 			'sidecar_online' => ! empty( $sidecar['online'] ),
 			'ext'            => $ext,
 		);
-	}
-
-	/**
-	 * Merge a single relative path into .svopt/scan without clobbering queued clicks or an active full scan.
-	 *
-	 * @param string $rel_path Relative upload path.
-	 * @return bool
-	 */
-	private function append_targeted_local_scan_path( $rel_path ) {
-		$clean = ltrim( str_replace( array( '\\', "\r", "\n" ), array( '/', '', '' ), (string) $rel_path ), '/' );
-		if ( '' === $clean || false !== strpos( $clean, '..' ) ) {
-			return false;
-		}
-
-		if ( ! svopt_ensure_state_dir() ) {
-			return false;
-		}
-
-		$paths        = svopt_get_upload_paths();
-		$trigger_file = $paths['scan_trigger_file'];
-		$tmp_file     = $trigger_file . '.tmp';
-		$fs           = svopt_get_filesystem();
-
-		if ( ! $fs || ! wp_is_writable( $paths['state_dir'] ) ) {
-			return false;
-		}
-
-		$is_targeted   = true;
-		$existing_list = array();
-
-		if ( file_exists( $trigger_file ) ) {
-			$raw = $fs->get_contents( $trigger_file );
-			if ( is_string( $raw ) ) {
-				$raw_lines     = preg_split( '/\r\n|\r|\n/', $raw );
-				$saw_targeted  = false;
-				$saw_any_line  = false;
-				if ( is_array( $raw_lines ) ) {
-					foreach ( $raw_lines as $raw_line ) {
-						$trimmed = trim( $raw_line );
-						if ( '' === $trimmed ) {
-							continue;
-						}
-						$saw_any_line = true;
-						if ( '# svopt-mode: targeted' === $trimmed ) {
-							$saw_targeted = true;
-							continue;
-						}
-						if ( 0 === strpos( $trimmed, '#' ) || false !== strpos( $trimmed, '..' ) ) {
-							continue;
-						}
-						$existing_list[] = ltrim( $trimmed, '/' );
-					}
-				}
-				if ( $saw_any_line && ! $saw_targeted ) {
-					$is_targeted = false;
-				}
-			}
-		}
-
-		$existing_list[] = $clean;
-		$existing_list   = array_values( array_unique( array_filter( $existing_list ) ) );
-
-		$lines = array();
-		if ( $is_targeted ) {
-			$lines[] = '# svopt-mode: targeted';
-		}
-		$lines[] = '# single-video-queue ' . gmdate( 'c' );
-		$lines   = array_merge( $lines, $existing_list );
-		$payload = implode( "\n", $lines ) . "\n";
-
-		if ( ! $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
-			return false;
-		}
-
-		if ( ! $fs->move( $tmp_file, $trigger_file, true ) ) {
-			wp_delete_file( $tmp_file );
-			return false;
-		}
-
-		return true;
-	}
-
-	/**
-	 * Remove any cached processed.log entry matching a relative upload path before force re-checking.
-	 *
-	 * @param string $rel_path Relative upload path.
-	 */
-	private function remove_processed_log_entry( $rel_path ) {
-		$clean = ltrim( str_replace( '\\', '/', (string) $rel_path ), '/' );
-		if ( '' === $clean ) {
-			return;
-		}
-
-		$paths         = svopt_get_upload_paths();
-		$processed_log = $paths['processed_log'];
-		if ( ! file_exists( $processed_log ) ) {
-			return;
-		}
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs || ! wp_is_writable( $paths['state_dir'] ) ) {
-			return;
-		}
-
-		$raw = $fs->get_contents( $processed_log );
-		if ( ! is_string( $raw ) || '' === $raw ) {
-			return;
-		}
-
-		$prefix = $clean . '|';
-		$kept   = array();
-		$lines  = preg_split( '/\r\n|\r|\n/', $raw );
-		if ( is_array( $lines ) ) {
-			foreach ( $lines as $line ) {
-				if ( '' === trim( $line ) ) {
-					continue;
-				}
-				if ( 0 === strpos( $line, $prefix ) ) {
-					continue;
-				}
-				$kept[] = $line;
-			}
-		}
-
-		$tmp_file = $processed_log . '.tmp';
-		$payload  = empty( $kept ) ? '' : ( implode( "\n", $kept ) . "\n" );
-		if ( $fs->put_contents( $tmp_file, $payload, FS_CHMOD_FILE ) ) {
-			if ( ! $fs->move( $tmp_file, $processed_log, true ) ) {
-				wp_delete_file( $tmp_file );
-			}
-		}
 	}
 
 	/**
@@ -1967,13 +1297,6 @@ class SVOPT_Meta_Sync {
 
 		if ( $this->job_queue ) {
 			$this->job_queue->clear_history_jobs();
-		}
-
-		$paths = svopt_get_upload_paths();
-		foreach ( array( 'processed_log', 'queue_file', 'processing_file', 'scan_trigger_file' ) as $path_key ) {
-			if ( ! empty( $paths[ $path_key ] ) && file_exists( $paths[ $path_key ] ) ) {
-				wp_delete_file( $paths[ $path_key ] );
-			}
 		}
 
 		delete_option( self::LAST_SYNC_OPTION );

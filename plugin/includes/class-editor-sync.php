@@ -130,14 +130,11 @@ class SVOPT_Editor_Sync {
 	}
 
 	/**
-	 * Flush any newly completed sidecar jobs and return live dashboard metrics for the Settings page.
+	 * Return live dashboard metrics for the Settings page.
 	 *
 	 * @return WP_REST_Response
 	 */
 	public function get_dashboard_status() {
-		$this->meta_sync->maybe_flush_queue_now();
-		$this->meta_sync->maybe_requeue_stale_pending_videos();
-
 		$sidecar = $this->meta_sync->get_sidecar_status();
 		$stats   = $this->meta_sync->get_library_stats();
 		$paths   = svopt_get_upload_paths();
@@ -195,8 +192,6 @@ class SVOPT_Editor_Sync {
 					'mode'             => $mode,
 					'uploads_dir'      => $paths['basedir'],
 					'uploads_writable' => wp_is_writable( $paths['basedir'] ),
-					'config_file'      => '.svopt/' . basename( $paths['config_file'] ),
-					'config_present'   => file_exists( $paths['config_file'] ),
 					'last_sync_text'   => $last_sync_text,
 				),
 			)
@@ -210,8 +205,6 @@ class SVOPT_Editor_Sync {
 	 * @return WP_REST_Response
 	 */
 	public function get_activity_list( WP_REST_Request $request ) {
-		$this->meta_sync->maybe_flush_queue_now();
-
 		$limit  = max( 1, min( 200, (int) ( $request->get_param( 'limit' ) ?? 50 ) ) );
 		$offset = max( 0, (int) ( $request->get_param( 'offset' ) ?? 0 ) );
 
@@ -275,10 +268,6 @@ class SVOPT_Editor_Sync {
 				);
 			}
 		}
-
-		// Flush pending sidecar queue items immediately so the editor updates in seconds instead of waiting on WP-Cron.
-		$this->meta_sync->maybe_flush_queue_now();
-		$this->meta_sync->maybe_requeue_stale_pending_videos();
 
 		$raw_status = (string) get_post_meta( $attachment_id, '_svopt_opt_status', true );
 		$ver        = (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true );

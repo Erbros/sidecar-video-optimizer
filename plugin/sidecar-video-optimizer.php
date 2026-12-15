@@ -3,7 +3,7 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           2.2.0
+ * Version:           3.0.0
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '2.2.0' );
+define( 'SVOPT_VERSION', '3.0.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SVOPT_OPTION_KEY', 'svopt_settings' );
@@ -276,7 +276,6 @@ function svopt_get_default_settings() {
 		'mode'                          => 'local',
 		'allow_insecure_http'           => false,
 		'enabled'                       => true,
-		'scan_existing_on_start'        => false,
 		'max_width'                     => 1920,
 		'max_height'                    => 1080,
 		'max_bitrate'                   => 6000000,
@@ -321,112 +320,75 @@ function svopt_get_asset_version( $relative_path ) {
 }
 
 /**
- * Return normalized upload paths used by the plugin and Docker sidecar.
+ * Return normalized upload paths used by the plugin.
  *
  * @return array<string, string>
  */
 function svopt_get_upload_paths() {
-	$upload_dir = wp_upload_dir();
-	$basedir    = untrailingslashit( (string) $upload_dir['basedir'] );
-	$baseurl    = untrailingslashit( (string) $upload_dir['baseurl'] );
-	$state_dir  = $basedir . '/.svopt';
+	$upload_dir   = wp_upload_dir();
+	$basedir      = is_array( $upload_dir ) && isset( $upload_dir['basedir'] ) ? untrailingslashit( (string) $upload_dir['basedir'] ) : '';
+	$baseurl      = is_array( $upload_dir ) && isset( $upload_dir['baseurl'] ) ? untrailingslashit( (string) $upload_dir['baseurl'] ) : '';
+	$staging_root = '' !== $basedir ? $basedir . '/sidecar-video-optimizer' : '';
 
 	return array(
-		'basedir'           => $basedir,
-		'baseurl'           => $baseurl,
-		'state_dir'         => $state_dir,
-		'remote_tmp_dir'    => $state_dir . '/remote-tmp',
-		'config_file'       => $state_dir . '/config.json',
-		'queue_file'        => $state_dir . '/queue',
-		'processing_file'   => $state_dir . '/queue.processing',
-		'status_file'       => $state_dir . '/status.json',
-		'scan_trigger_file' => $state_dir . '/scan',
-		'processed_log'     => $state_dir . '/processed.log',
+		'basedir'        => $basedir,
+		'baseurl'        => $baseurl,
+		'staging_root'   => $staging_root,
+		'remote_tmp_dir' => '' !== $staging_root ? $staging_root . '/staging' : '',
 	);
 }
 
 /**
- * Ensure the protected .svopt state directory exists, write Apache/directory guards,
- * and perform one-time migration of legacy root dotfiles into .svopt/.
+ * Ensure the protected slug-named staging directory exists for Remote Mode chunk uploads.
  *
- * @return bool True when state_dir exists and is writable.
+ * Local Mode never calls this function and writes zero internal state files under uploads.
+ *
+ * @return bool True when staging_root and remote_tmp_dir exist and are writable.
  */
-function svopt_ensure_state_dir() {
-	$paths     = svopt_get_upload_paths();
-	$state_dir = $paths['state_dir'];
-	$basedir   = $paths['basedir'];
+function svopt_ensure_staging_dir() {
+	$paths        = svopt_get_upload_paths();
+	$staging_root = $paths['staging_root'];
+	$staging_dir  = $paths['remote_tmp_dir'];
 
-	if ( ! is_dir( $state_dir ) ) {
-		wp_mkdir_p( $state_dir );
-	}
-
-	if ( ! is_dir( $state_dir ) || ! wp_is_writable( $state_dir ) ) {
+	if ( '' === $paths['basedir'] || '' === $staging_root || '' === $staging_dir ) {
 		return false;
 	}
 
-	$htaccess_file     = $state_dir . '/.htaccess';
-	$index_file        = $state_dir . '/index.php';
-	$legacy_processed  = $basedir . '/.sidecar-video-optimizer-processed.log';
-	$legacy_queue      = $basedir . '/.sidecar-video-optimizer.queue';
-	$legacy_config     = $basedir . '/.sidecar-video-optimizer-config.json';
-	$legacy_status     = $basedir . '/.sidecar-video-optimizer-status.json';
-	$legacy_scan       = $basedir . '/.sidecar-video-optimizer.scan';
-	$legacy_remote_tmp = $basedir . '/.svopt-remote-tmp';
+	if ( ! is_dir( $staging_dir ) ) {
+		wp_mkdir_p( $staging_dir );
+	}
 
-	$needs_fs = ! file_exists( $htaccess_file )
-		|| ! file_exists( $index_file )
-		|| file_exists( $legacy_processed )
-		|| file_exists( $legacy_queue )
-		|| is_dir( $legacy_remote_tmp );
+	if ( ! is_dir( $staging_dir ) || ! wp_is_writable( $staging_dir ) ) {
+		return false;
+	}
 
-	$fs = $needs_fs ? svopt_get_filesystem() : null;
+	$needs_fs = false;
+	foreach ( array( $staging_root, $staging_dir ) as $protected_dir ) {
+		if ( ! file_exists( $protected_dir . '/.htaccess' ) || ! file_exists( $protected_dir . '/index.php' ) ) {
+			$needs_fs = true;
+			break;
+		}
+	}
 
-	if ( ! file_exists( $htaccess_file ) && $fs ) {
+	if ( $needs_fs ) {
+		$fs = svopt_get_filesystem();
+		if ( ! $fs ) {
+			return false;
+		}
+
 		$htaccess_body = "<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nOrder allow,deny\nDeny from all\n</IfModule>\n";
-		$fs->put_contents( $htaccess_file, $htaccess_body, FS_CHMOD_FILE );
-	}
+		$index_body    = "<?php\n// Silence is golden.\n";
 
-	if ( ! file_exists( $index_file ) && $fs ) {
-		$fs->put_contents( $index_file, "<?php\n// Silence is golden.\n", FS_CHMOD_FILE );
-	}
-
-	if ( file_exists( $legacy_processed ) ) {
-		if ( ! file_exists( $paths['processed_log'] ) ) {
-			if ( $fs ) {
-				$fs->move( $legacy_processed, $paths['processed_log'], false );
+		foreach ( array( $staging_root, $staging_dir ) as $protected_dir ) {
+			$htaccess_file = $protected_dir . '/.htaccess';
+			if ( ! file_exists( $htaccess_file ) ) {
+				$fs->put_contents( $htaccess_file, $htaccess_body, FS_CHMOD_FILE );
 			}
-		} else {
-			wp_delete_file( $legacy_processed );
-		}
-	}
 
-	if ( file_exists( $legacy_queue ) ) {
-		if ( ! file_exists( $paths['queue_file'] ) ) {
-			if ( $fs ) {
-				$fs->move( $legacy_queue, $paths['queue_file'], false );
+			$index_file = $protected_dir . '/index.php';
+			if ( ! file_exists( $index_file ) ) {
+				$fs->put_contents( $index_file, $index_body, FS_CHMOD_FILE );
 			}
-		} elseif ( $fs ) {
-			$legacy_contents  = (string) $fs->get_contents( $legacy_queue );
-			$current_contents = (string) $fs->get_contents( $paths['queue_file'] );
-			if ( '' !== trim( $legacy_contents ) ) {
-				$merged = rtrim( $current_contents, "\r\n" );
-				$merged = '' !== $merged ? $merged . "\n" . ltrim( $legacy_contents, "\r\n" ) : $legacy_contents;
-				$fs->put_contents( $paths['queue_file'], $merged, FS_CHMOD_FILE );
-			}
-			wp_delete_file( $legacy_queue );
-		}
-	}
-
-	foreach ( array( $legacy_config, $legacy_status, $legacy_scan ) as $legacy_file ) {
-		if ( file_exists( $legacy_file ) ) {
-			wp_delete_file( $legacy_file );
-		}
-	}
-
-	if ( is_dir( $legacy_remote_tmp ) && $fs ) {
-		$items = $fs->dirlist( $legacy_remote_tmp, true, false );
-		if ( is_array( $items ) && empty( $items ) ) {
-			$fs->rmdir( $legacy_remote_tmp, false );
 		}
 	}
 
@@ -448,7 +410,7 @@ function svopt_resolve_upload_path( $rel_path, $must_exist = true ) {
 	}
 
 	$clean = ltrim( $rel_path, '/' );
-	if ( '' === $clean || preg_match( '#(^|/)\.\.(/|$)#', $clean ) || preg_match( '#^[a-zA-Z]:#', $clean ) || preg_match( '#(^|/)(\.svopt|\.svopt-remote-tmp)(/|$)#', $clean ) ) {
+	if ( '' === $clean || preg_match( '#(^|/)\.\.(/|$)#', $clean ) || preg_match( '#^[a-zA-Z]:#', $clean ) || preg_match( '#(^|/)(sidecar-video-optimizer|\.svopt|\.svopt-remote-tmp)(/|$)#', $clean ) ) {
 		return '';
 	}
 
@@ -459,6 +421,7 @@ function svopt_resolve_upload_path( $rel_path, $must_exist = true ) {
 	}
 
 	$protected_prefixes = array(
+		$real_base . DIRECTORY_SEPARATOR . 'sidecar-video-optimizer',
 		$real_base . DIRECTORY_SEPARATOR . '.svopt',
 		$real_base . DIRECTORY_SEPARATOR . '.svopt-remote-tmp',
 	);
@@ -522,29 +485,12 @@ function svopt_get_filesystem() {
 	}
 
 	$paths = svopt_get_upload_paths();
-	if ( ! WP_Filesystem( false, $paths['basedir'], true ) ) {
+	if ( '' === $paths['basedir'] || ! WP_Filesystem( false, $paths['basedir'], true ) ) {
 		return null;
 	}
 
 	return $wp_filesystem instanceof WP_Filesystem_Base ? $wp_filesystem : null;
 }
-
-/**
- * Register a 1-minute WP-Cron schedule for timely metadata sync.
- *
- * @param array<string, array<string, mixed>> $schedules Existing cron schedules.
- * @return array<string, array<string, mixed>>
- */
-function svopt_register_cron_schedule( $schedules ) {
-	if ( ! isset( $schedules['svopt_every_minute'] ) ) {
-		$schedules['svopt_every_minute'] = array(
-			'interval' => 60,
-			'display'  => __( 'Every Minute (Sidecar Video Optimizer)', 'sidecar-video-optimizer' ),
-		);
-	}
-	return $schedules;
-}
-add_filter( 'cron_schedules', 'svopt_register_cron_schedule' );
 
 /**
  * Plugin activation callback.
@@ -557,10 +503,8 @@ function svopt_activate_plugin() {
 	$job_queue = new SVOPT_Job_Queue();
 	$job_queue->maybe_install_table();
 
-	SVOPT_Admin_Settings::write_config_file( svopt_get_settings() );
-
 	if ( ! wp_next_scheduled( SVOPT_CRON_HOOK ) ) {
-		wp_schedule_event( time() + 60, 'svopt_every_minute', SVOPT_CRON_HOOK );
+		wp_schedule_event( time() + HOUR_IN_SECONDS, 'hourly', SVOPT_CRON_HOOK );
 	}
 }
 register_activation_hook( SVOPT_PLUGIN_FILE, 'svopt_activate_plugin' );

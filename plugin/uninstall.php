@@ -16,6 +16,7 @@ function svopt_uninstall_cleanup_site() {
 	delete_option( 'svopt_settings' );
 	delete_option( 'svopt_last_sync_stats' );
 	delete_option( 'svopt_remote_secret' );
+	delete_option( 'svopt_staging_key' );
 	delete_option( 'svopt_remote_worker_status' );
 	delete_option( 'svopt_db_version' );
 
@@ -28,13 +29,20 @@ function svopt_uninstall_cleanup_site() {
 	wp_clear_scheduled_hook( 'svopt_process_queue_event' );
 
 	global $wpdb;
-	$jobs_table = $wpdb->prefix . 'svopt_jobs';
-	// Drop plugin job queue table on full plugin uninstall.
+	$jobs_table   = $wpdb->prefix . 'svopt_jobs';
+	$nonces_table = $wpdb->prefix . 'svopt_nonces';
+	// Drop plugin job queue and nonce replay tables on full plugin uninstall.
 	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange
 	$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $jobs_table ) );
+	// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.DirectDatabaseQuery.SchemaChange
+	$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', $nonces_table ) );
 
-	$upload_dir    = wp_upload_dir();
-	$basedir       = untrailingslashit( (string) $upload_dir['basedir'] );
+	$upload_dir = wp_upload_dir();
+	$basedir    = is_array( $upload_dir ) && isset( $upload_dir['basedir'] ) ? untrailingslashit( (string) $upload_dir['basedir'] ) : '';
+	if ( '' === $basedir ) {
+		return;
+	}
+
 	$cleanup_files = array(
 		$basedir . '/.sidecar-video-optimizer-config.json',
 		$basedir . '/.sidecar-video-optimizer-status.json',
@@ -50,6 +58,7 @@ function svopt_uninstall_cleanup_site() {
 	}
 
 	$cleanup_dirs = array(
+		$basedir . '/sidecar-video-optimizer',
 		$basedir . '/.svopt',
 		$basedir . '/.svopt-remote-tmp',
 	);

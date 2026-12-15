@@ -597,7 +597,7 @@ is_ignored_file() {
     base="$(basename "$filepath")"
 
     case "$filepath" in
-        "${STATE_DIR}"|"${STATE_DIR}"/*|*/.svopt|*/.svopt/*|*/.svopt-remote-tmp|*/.svopt-remote-tmp/*) return 0 ;;
+        "${STATE_DIR}"|"${STATE_DIR}"/*|*/.svopt|*/.svopt/*|*/.svopt-remote-tmp|*/.svopt-remote-tmp/*|*/sidecar-video-optimizer|*/sidecar-video-optimizer/*) return 0 ;;
     esac
 
     case "$base" in

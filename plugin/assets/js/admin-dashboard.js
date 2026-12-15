@@ -412,57 +412,73 @@
 			headline = sidecar.current_file
 				? sprintf(
 						/* translators: %s: relative file path */
-						__( 'Sidecar Working — Processing %s', 'sidecar-video-optimizer' ),
+						__( 'Worker Processing — %s', 'sidecar-video-optimizer' ),
 						sidecar.current_file
 				  )
-				: __( 'Sidecar Working — Transcoding video…', 'sidecar-video-optimizer' );
-		} else if ( state === 'scanning' ) {
-			headline = __( 'Sidecar Scanning /uploads for unprocessed videos…', 'sidecar-video-optimizer' );
+				: __( 'Worker Processing — Transcoding video…', 'sidecar-video-optimizer' );
 		} else if ( state === 'paused' ) {
-			headline = __( 'Sidecar Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
+			headline = __( 'Worker Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
 		} else if ( state === 'idle' ) {
 			headline = isRemote
 				? __( 'Remote Worker Online — Polling WordPress queue', 'sidecar-video-optimizer' )
-				: __( 'Sidecar Online — Watching /uploads for new videos', 'sidecar-video-optimizer' );
+				: __( 'Local Sidecar Online — Polling WordPress queue', 'sidecar-video-optimizer' );
 		} else {
 			headline = isRemote
 				? __( 'Remote Worker Offline — Not responding', 'sidecar-video-optimizer' )
-				: __( 'Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
+				: __( 'Local Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
 		}
 		setText( 'svopt-status-headline', headline );
 
 		var subline;
 		if ( state !== 'offline' ) {
 			subline = isRemote
-				? __( 'Connected to remote worker over HTTPS/REST', 'sidecar-video-optimizer' )
-				: __( 'Connected to sidecar container', 'sidecar-video-optimizer' );
+				? __( 'Connected over REST · Pull/push transfer over HTTPS', 'sidecar-video-optimizer' )
+				: __( 'Connected over REST · Direct /uploads access (zero HTTP file transfer)', 'sidecar-video-optimizer' );
 		} else if ( typeof sidecar.heartbeat_age === 'number' ) {
 			subline = isRemote
 				? sprintf(
 						/* translators: %s: elapsed time since remote worker was last seen */
-						__( 'Last seen %s ago — ensure the remote worker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
+						__( 'Last seen %s ago — ensure the Docker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
 						formatElapsed( sidecar.heartbeat_age )
 				  )
 				: sprintf(
-						/* translators: %s: elapsed time since sidecar was last seen */
-						__( 'Last seen %s ago — ensure the sidecar container is running and sharing /uploads.', 'sidecar-video-optimizer' ),
+						/* translators: %s: elapsed time since local sidecar was last seen */
+						__( 'Last seen %s ago — ensure the Docker container is running with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
 						formatElapsed( sidecar.heartbeat_age )
 				  );
 		} else {
 			subline = isRemote
 				? __(
-						'Start your remote Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).',
+						'Start your Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).',
 						'sidecar-video-optimizer'
 				  )
 				: __(
-						'Ensure the sidecar container is running and sharing the /uploads volume.',
+						'Start your Docker sidecar with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).',
 						'sidecar-video-optimizer'
 				  );
 		}
-		if ( sidecar.scan_requested && state !== 'scanning' ) {
-			subline += ' · ' + __( 'Scan queued…', 'sidecar-video-optimizer' );
-		}
 		setText( 'svopt-status-subline', subline );
+
+		var mismatchBox = byId( 'svopt-mode-mismatch' );
+		if ( mismatchBox ) {
+			var mismatchP = mismatchBox.querySelector( 'p' );
+			if ( sidecar.mode_mismatch && sidecar.worker_mode ) {
+				if ( mismatchP ) {
+					mismatchP.textContent = sprintf(
+						/* translators: 1: WordPress operating mode (local/remote), 2: connected container mode (local/remote) */
+						__( 'Mode mismatch: WordPress is set to MODE=%1$s while the connected Docker container is running MODE=%2$s. Jobs will not be claimed until both match.', 'sidecar-video-optimizer' ),
+						sidecar.mode || 'local',
+						sidecar.worker_mode
+					);
+				}
+				mismatchBox.hidden = false;
+			} else {
+				if ( mismatchP ) {
+					mismatchP.textContent = '';
+				}
+				mismatchBox.hidden = true;
+			}
+		}
 
 		var errBox = byId( 'svopt-last-error' );
 		if ( errBox ) {
@@ -567,22 +583,6 @@
 							? __( 'Writable', 'sidecar-video-optimizer' )
 							: __( 'Not Writable', 'sidecar-video-optimizer' ) ) +
 						')'
-				)
-			);
-		}
-
-		var configTd = byId( 'svopt-row-config' );
-		if ( configTd ) {
-			configTd.textContent = '';
-			var configCode = document.createElement( 'code' );
-			configCode.textContent = system.config_file || '';
-			configTd.appendChild( configCode );
-			configTd.appendChild(
-				document.createTextNode(
-					' — ' +
-						( system.config_present
-							? __( 'Present', 'sidecar-video-optimizer' )
-							: __( 'Missing (save settings to generate)', 'sidecar-video-optimizer' ) )
 				)
 			);
 		}
@@ -957,8 +957,7 @@
 		function nextDelay( data ) {
 			var state = data && data.sidecar ? data.sidecar.state : 'offline';
 			var pending = data && data.stats ? ( data.stats.pending_count || 0 ) + ( data.stats.sync_queue_count || 0 ) : 0;
-			var scanRequested = data && data.sidecar ? !! data.sidecar.scan_requested : false;
-			if ( state === 'processing' || state === 'scanning' || pending > 0 || scanRequested ) {
+			if ( state === 'processing' || pending > 0 ) {
 				return config.pollActiveMs || 4000;
 			}
 			return config.pollIdleMs || 10000;

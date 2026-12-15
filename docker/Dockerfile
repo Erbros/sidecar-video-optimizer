@@ -8,7 +8,6 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
-        inotify-tools \
         jq \
         gosu \
         util-linux \
@@ -42,7 +41,7 @@ ENV MODE=local \
     LOG_LEVEL=info
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD pgrep -f 'watch-videos\.sh|remote-worker\.py' >/dev/null || exit 1
+    CMD pgrep -f 'remote-worker\.py' >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
-CMD ["/usr/local/bin/watch-videos.sh"]
+CMD ["python3", "/usr/local/bin/remote-worker.py"]
