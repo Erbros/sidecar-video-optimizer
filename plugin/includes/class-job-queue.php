@@ -145,21 +145,26 @@ class SVOPT_Job_Queue {
 		$table     = $this->get_table_name();
 		$now_mysql = gmdate( 'Y-m-d H:i:s' );
 
-		// Lookup existing active (pending/claimed) job for this attachment to avoid duplicate queue entries.
+		// Lookup existing active (pending/claimed) job for this attachment or file path to avoid duplicate queue entries.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$active_id = (int) $wpdb->get_var(
 			$wpdb->prepare(
 				"SELECT id FROM %i
-				 WHERE attachment_id = %d
+				 WHERE (attachment_id = %d OR rel_path = %s)
 				   AND status IN ('pending', 'claimed')
 				 ORDER BY id DESC
 				 LIMIT 1",
 				$table,
-				$attachment_id
+				$attachment_id,
+				$rel_path
 			)
 		);
 
 		if ( $active_id > 0 ) {
+			update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
+			delete_post_meta( $attachment_id, '_svopt_last_error' );
+			wp_cache_delete( 'summary', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
+			wp_cache_delete( 'unprocessed_paths', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
 			return $active_id;
 		}
 
@@ -169,12 +174,13 @@ class SVOPT_Job_Queue {
 			$failed_id = (int) $wpdb->get_var(
 				$wpdb->prepare(
 					"SELECT id FROM %i
-					 WHERE attachment_id = %d
+					 WHERE (attachment_id = %d OR rel_path = %s)
 					   AND status = 'failed'
 					 ORDER BY id DESC
 					 LIMIT 1",
 					$table,
-					$attachment_id
+					$attachment_id,
+					$rel_path
 				)
 			);
 
@@ -183,6 +189,7 @@ class SVOPT_Job_Queue {
 				$wpdb->update(
 					$table,
 					array(
+						'attachment_id'    => $attachment_id,
 						'rel_path'         => $rel_path,
 						'status'           => 'pending',
 						'worker_id'        => '',
@@ -192,7 +199,7 @@ class SVOPT_Job_Queue {
 						'updated_at'       => $now_mysql,
 					),
 					array( 'id' => $failed_id ),
-					array( '%s', '%s', '%s', '%s', '%d', '%s', '%s' ),
+					array( '%d', '%s', '%s', '%s', '%s', '%d', '%s', '%s' ),
 					array( '%d' )
 				);
 				update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
@@ -359,7 +366,7 @@ class SVOPT_Job_Queue {
 		// Fetch all failed job rows so corresponding attachment meta can be reset atomically alongside the queue update.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 		$rows = $wpdb->get_results(
-			$wpdb->prepare( "SELECT id, attachment_id FROM %i WHERE status = 'failed'", $table ),
+			$wpdb->prepare( "SELECT id, attachment_id, rel_path FROM %i WHERE status = 'failed'", $table ),
 			ARRAY_A
 		);
 
@@ -387,9 +394,21 @@ class SVOPT_Job_Queue {
 
 		foreach ( $rows as $row ) {
 			$attachment_id = isset( $row['attachment_id'] ) ? (int) $row['attachment_id'] : 0;
+			$rel_path      = isset( $row['rel_path'] ) ? (string) $row['rel_path'] : '';
+			$target_ids    = array();
 			if ( $attachment_id > 0 ) {
-				update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
-				delete_post_meta( $attachment_id, '_svopt_last_error' );
+				$target_ids[] = $attachment_id;
+			}
+			if ( '' !== $rel_path && class_exists( 'SVOPT_Meta_Sync' ) ) {
+				foreach ( SVOPT_Meta_Sync::get_attachment_ids_by_rel_path( $rel_path ) as $sibling_id ) {
+					if ( $sibling_id !== $attachment_id && 'failed' === (string) get_post_meta( $sibling_id, '_svopt_opt_status', true ) && '' === (string) get_post_meta( $sibling_id, '_svopt_opt_ver', true ) ) {
+						$target_ids[] = $sibling_id;
+					}
+				}
+			}
+			foreach ( array_unique( $target_ids ) as $tid ) {
+				update_post_meta( $tid, '_svopt_opt_status', 'pending' );
+				delete_post_meta( $tid, '_svopt_last_error' );
 			}
 		}
 
@@ -609,6 +628,75 @@ class SVOPT_Job_Queue {
 	}
 
 	/**
+	 * Mark any duplicate pending jobs targeting the same relative file path as completed.
+	 *
+	 * @param int    $completed_job_id Completed primary job ID.
+	 * @param string $rel_path         Final relative path inside uploads.
+	 * @param string $source_rel_path  Optional pre-migration source relative path.
+	 * @return int Number of sibling pending jobs closed.
+	 */
+	public function complete_sibling_pending_jobs( $completed_job_id, $rel_path, $source_rel_path = '' ) {
+		global $wpdb;
+
+		if ( ! $this->maybe_install_table() ) {
+			return 0;
+		}
+
+		$completed_job_id = (int) $completed_job_id;
+		$rel_path         = ltrim( str_replace( '\\', '/', (string) $rel_path ), '/' );
+		$source_rel_path  = ltrim( str_replace( '\\', '/', (string) $source_rel_path ), '/' );
+		if ( '' === $rel_path ) {
+			return 0;
+		}
+
+		$table     = $this->get_table_name();
+		$now_mysql = gmdate( 'Y-m-d H:i:s' );
+
+		if ( '' !== $source_rel_path && $source_rel_path !== $rel_path ) {
+			// Close redundant pending jobs sharing either the target or pre-migration file path.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$updated = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE %i
+					 SET status = 'completed',
+					     lease_expires_at = NULL,
+					     last_error = '',
+					     updated_at = %s
+					 WHERE id <> %d
+					   AND status = 'pending'
+					   AND (rel_path = %s OR rel_path = %s)",
+					$table,
+					$now_mysql,
+					$completed_job_id,
+					$rel_path,
+					$source_rel_path
+				)
+			);
+		} else {
+			// Close redundant pending jobs sharing the same relative file path.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$updated = $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE %i
+					 SET status = 'completed',
+					     lease_expires_at = NULL,
+					     last_error = '',
+					     updated_at = %s
+					 WHERE id <> %d
+					   AND status = 'pending'
+					   AND rel_path = %s",
+					$table,
+					$now_mysql,
+					$completed_job_id,
+					$rel_path
+				)
+			);
+		}
+
+		return false !== $updated ? (int) $updated : 0;
+	}
+
+	/**
 	 * Record an error on a claimed job and either requeue it for retry or mark it failed.
 	 *
 	 * @param int    $job_id        Job ID.
@@ -652,9 +740,23 @@ class SVOPT_Job_Queue {
 
 		if ( false !== $updated && $updated > 0 && ! $can_retry ) {
 			$attachment_id = isset( $job['attachment_id'] ) ? (int) $job['attachment_id'] : 0;
+			$rel_path      = isset( $job['rel_path'] ) ? (string) $job['rel_path'] : '';
+			$failed_ids    = array();
 			if ( $attachment_id > 0 ) {
-				update_post_meta( $attachment_id, '_svopt_opt_status', 'failed' );
-				update_post_meta( $attachment_id, '_svopt_last_error', $clean_err );
+				$failed_ids[] = $attachment_id;
+			}
+			if ( '' !== $rel_path && class_exists( 'SVOPT_Meta_Sync' ) ) {
+				foreach ( SVOPT_Meta_Sync::get_attachment_ids_by_rel_path( $rel_path ) as $sibling_id ) {
+					if ( $sibling_id !== $attachment_id && 'pending' === (string) get_post_meta( $sibling_id, '_svopt_opt_status', true ) && '' === (string) get_post_meta( $sibling_id, '_svopt_opt_ver', true ) ) {
+						$failed_ids[] = $sibling_id;
+					}
+				}
+			}
+			foreach ( array_unique( $failed_ids ) as $fid ) {
+				update_post_meta( $fid, '_svopt_opt_status', 'failed' );
+				update_post_meta( $fid, '_svopt_last_error', $clean_err );
+			}
+			if ( ! empty( $failed_ids ) ) {
 				wp_cache_delete( 'summary', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
 				wp_cache_delete( 'unprocessed_paths', SVOPT_Meta_Sync::STATS_CACHE_GROUP );
 			}

@@ -1133,6 +1133,7 @@ class SVOPT_Remote_API {
 		$final_size = file_exists( $target_abs_path ) ? (int) wp_filesize( $target_abs_path ) : 0;
 
 		$sync_payload = array(
+			'attachment_id'   => $att_id,
 			'rel_path'        => $target_rel_path,
 			'source_rel_path' => $source_rel_path,
 			'poster_rel_path' => $poster_rel_path,
@@ -1153,6 +1154,7 @@ class SVOPT_Remote_API {
 		}
 
 		$this->job_queue->complete_job( $job_id, $worker_id );
+		$this->job_queue->complete_sibling_pending_jobs( $job_id, $target_rel_path, $source_rel_path );
 
 		$this->update_remote_status(
 			array(

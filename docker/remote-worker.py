@@ -198,7 +198,7 @@ def log_msg(level, message):
     if level == "DEBUG" and os.environ.get("LOG_LEVEL", "info").lower() != "debug":
         return
     ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    print(f"[{ts}] [{level}] [worker] {message}", flush=True)
+    print(f"[{ts}] [{level}] [sidecar] {message}", flush=True)
 
 
 def parse_bool(value, default=False):
@@ -1367,7 +1367,7 @@ def main():
     site_list = ", ".join(f"{s['name']}={s['url']}" for s in sites)
     log_msg(
         "INFO",
-        f"Starting worker '{worker_id}' ({format_version_label(worker_version)}, min_plugin=v{MIN_PLUGIN_VERSION}) for {len(sites)} site(s) ({site_list}) uploads_mounted={uploads_mounted} HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
+        f"Starting sidecar '{worker_id}' ({format_version_label(worker_version)}, min_plugin=v{MIN_PLUGIN_VERSION}) for {len(sites)} site(s) ({site_list}) uploads_mounted={uploads_mounted} HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
     )
 
     last_active_at = 0.0

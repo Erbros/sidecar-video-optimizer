@@ -926,7 +926,7 @@ enqueue_job() {
         }')"
 
     append_with_lock "$QUEUE_FILE" "$payload"
-    log_msg "INFO" "Queued sync job: $rel_path (status=$status, codec=${source_codec}->${codec}, ${width}x${height}, size=${size})"
+    log_msg "INFO" "Result ready: $rel_path (status=$status, codec=${source_codec}->${codec}, ${width}x${height}, size=${size})"
 }
 
 process_video() {
@@ -1098,7 +1098,7 @@ process_video() {
 
     if [ "$ext" = "mp4" ] && has_wp_optimized_tag "$probe_json"; then
         if wp_optimized_within_limits "$v_width" "$v_height" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate"; then
-            log_msg "INFO" "Already tagged wp-optimized and within fast-path limits (${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}), recording signature and syncing metadata: $rel_path"
+            log_msg "INFO" "Already tagged wp-optimized and within fast-path limits (${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}); skipping re-encode: $rel_path"
             record_processed_sig "$rel_path" "$current_size" "$current_mtime"
 
             local opt_poster opt_poster_rel="" opt_mtime

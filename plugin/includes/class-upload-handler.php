@@ -306,6 +306,7 @@ class SVOPT_Upload_Handler {
 
 					$this->meta_sync->sync_single_job(
 						array(
+							'attachment_id'   => $attachment_id,
 							'rel_path'        => $rel_path,
 							'poster_rel_path' => $poster_rel_path,
 							'status'          => 'fast_path',

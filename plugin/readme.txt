@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.2
+Stable tag: 3.1.3
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,10 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 
 == Changelog ==
 
+= 3.1.3 =
+* Deduplicated queued jobs by relative file path and synchronized all non-trash Media Library attachments sharing the same physical video file so duplicate entries never trigger redundant sidecar jobs, stay stuck in Pending, overwrite each other's Optimized status, or double-count Total Storage Saved.
+* Updated container log prefixes and status lines to use Sidecar terminology and removed leftover v1/v2 sync-queue phrasing.
+
 = 3.1.2 =
 * Standardized user-facing terminology across WordPress Settings, status banners, compatibility notices, container warnings, and documentation on **Sidecar** / **Sidecar container** with **Local** and **Remote** modes (no changes to existing REST endpoints or container environment variables).
 
@@ -130,6 +134,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.1.3 =
+Handles duplicate Media Library attachments sharing the same video file cleanly without running duplicate jobs, leaving siblings stuck in pending, or double-counting storage savings.
 
 = 3.1.2 =
 Standardizes terminology across WordPress Settings, notices, logs, and documentation on "Sidecar" / "Sidecar container" with "Local" and "Remote" modes.
