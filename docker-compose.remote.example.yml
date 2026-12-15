@@ -13,14 +13,13 @@ services:
     # For NVIDIA NVENC hardware encoding, install NVIDIA Container Toolkit and uncomment:
     # gpus: all
     environment:
-      MODE: remote
       ENABLE_VAAPI: "true"
       VAAPI_DEVICE: /dev/dri/renderD128
       ENABLE_NVENC: "auto"
       CPU_CORES: "0,1"
       NICE_LEVEL: 19
 
-      # Single-site configuration (copy URL & secret from WP Settings -> Sidecar Video Optimizer):
+      # Single-site configuration (select Remote Worker in WP Settings -> Sidecar Video Optimizer):
       WP_URL: https://example.com
       WP_SECRET: ${WP_SECRET}
 

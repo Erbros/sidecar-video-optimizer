@@ -856,22 +856,16 @@ class SVOPT_Admin_Settings {
 			$has_secret = true;
 		}
 
-		$state         = (string) ( $sidecar['state'] ?? 'offline' );
-		$current_file  = (string) ( $sidecar['current_file'] ?? '' );
-		$encoder_label = ! empty( $sidecar['hw_accel_label'] )
+		$state           = (string) ( $sidecar['state'] ?? 'offline' );
+		$current_file    = (string) ( $sidecar['current_file'] ?? '' );
+		$encoder_label   = ! empty( $sidecar['hw_accel_label'] )
 			? (string) $sidecar['hw_accel_label']
 			: ( ! empty( $sidecar['vaapi_available'] ) ? __( 'VAAPI GPU', 'sidecar-video-optimizer' ) : __( 'CPU libx264', 'sidecar-video-optimizer' ) );
-		$heartbeat_age = $sidecar['heartbeat_age'];
-		$last_error    = (string) ( $sidecar['last_error'] ?? '' );
-		$mode_mismatch = ! empty( $sidecar['mode_mismatch'] );
-		$worker_mode   = (string) ( $sidecar['worker_mode'] ?? '' );
-		$mismatch_msg  = $mode_mismatch
-			? sprintf(
-				/* translators: 1: WordPress operating mode (local/remote), 2: connected container mode (local/remote) */
-				__( 'Mode mismatch: WordPress is set to MODE=%1$s while the connected Docker container is running MODE=%2$s. Jobs will not be claimed until both match.', 'sidecar-video-optimizer' ),
-				$mode,
-				$worker_mode
-			)
+		$heartbeat_age   = $sidecar['heartbeat_age'];
+		$last_error      = (string) ( $sidecar['last_error'] ?? '' );
+		$uploads_missing = ! empty( $sidecar['uploads_missing'] );
+		$uploads_msg     = $uploads_missing
+			? __( 'WordPress is set to Local Mode, but the connected Docker container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote Worker below.', 'sidecar-video-optimizer' )
 			: '';
 
 		if ( 'processing' === $state ) {
@@ -902,18 +896,18 @@ class SVOPT_Admin_Settings {
 			$banner_subline = $is_remote
 				? sprintf(
 					/* translators: %s: elapsed time since remote worker was last seen */
-					__( 'Last seen %s ago — ensure the Docker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
+					__( 'Last seen %s ago — ensure the Docker container is running with WP_URL and WP_SECRET.', 'sidecar-video-optimizer' ),
 					$this->format_elapsed_duration( (int) $heartbeat_age )
 				)
 				: sprintf(
 					/* translators: %s: elapsed time since local sidecar was last seen */
-					__( 'Last seen %s ago — ensure the Docker container is running with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
+					__( 'Last seen %s ago — ensure the Docker container is running with WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
 					$this->format_elapsed_duration( (int) $heartbeat_age )
 				);
 		} else {
 			$banner_subline = $is_remote
-				? __( 'Start your Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).', 'sidecar-video-optimizer' )
-				: __( 'Start your Docker sidecar with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).', 'sidecar-video-optimizer' );
+				? __( 'Start your Docker worker with WP_URL and WP_SECRET (see connection details below).', 'sidecar-video-optimizer' )
+				: __( 'Start your Docker sidecar with WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).', 'sidecar-video-optimizer' );
 		}
 
 		$failed_count = isset( $stats['failed_count'] ) ? (int) $stats['failed_count'] : 0;
@@ -978,8 +972,8 @@ class SVOPT_Admin_Settings {
 				</div>
 			</div>
 
-			<div id="svopt-mode-mismatch" class="notice notice-error inline svopt-inline-error"<?php echo '' === $mismatch_msg ? ' hidden' : ''; ?>>
-				<p><?php echo '' !== $mismatch_msg ? esc_html( $mismatch_msg ) : ''; ?></p>
+			<div id="svopt-uploads-missing" class="notice notice-error inline svopt-inline-error"<?php echo '' === $uploads_msg ? ' hidden' : ''; ?>>
+				<p><?php echo '' !== $uploads_msg ? esc_html( $uploads_msg ) : ''; ?></p>
 			</div>
 
 			<div id="svopt-last-error" class="notice notice-warning inline svopt-inline-error"<?php echo '' === $last_error ? ' hidden' : ''; ?>>
@@ -1461,7 +1455,6 @@ class SVOPT_Admin_Settings {
 		}
 
 		$compose .= "    environment:\n"
-			. '      MODE: ' . ( $is_remote ? 'remote' : 'local' ) . "\n"
 			. '      WP_URL: ' . $site_url . ( $is_remote ? '' : ' # Or internal Docker URL like http://wordpress' ) . "\n"
 			. "      WP_SECRET: \${WP_SECRET}\n";
 

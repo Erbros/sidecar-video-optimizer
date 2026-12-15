@@ -845,7 +845,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             srv_redir.shutdown()
             srv_redir.server_close()
 
-    def test_local_mode_direct_io_zero_http_transfer_zero_svopt_and_mode_mismatch(self):
+    def test_local_mode_direct_io_zero_http_transfer_zero_svopt_and_auto_mode(self):
         uploads_dir = os.path.join(self.tmpdir, "local-uploads")
         sub_dir = os.path.join(uploads_dir, "2026", "12")
         os.makedirs(sub_dir, exist_ok=True)
@@ -975,9 +975,9 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "settings": local_settings,
             },
         )
-        state_mismatch = MockWordPressState(
+        state_sec_local = MockWordPressState(
             secret="2" * 64,
-            mode="remote",  # Deliberately disagrees with worker_mode="local"
+            mode="local",  # Secondary site trying to use Local Mode must be isolated/skipped
             uploads_dir=uploads_dir,
             job_spec={
                 "id": 403,
@@ -988,14 +988,29 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "settings": local_settings,
             },
         )
+        state_unmounted = MockWordPressState(
+            secret="3" * 64,
+            mode="local",  # Primary site in Local Mode without mounted /uploads must report uploads_mounted=False and skip
+            uploads_dir=None,
+            job_spec={
+                "id": 404,
+                "attachment_id": 704,
+                "rel_path": "2026/12/local_raw.mp4",
+                "source_file": local_raw,
+                "output_dir": self.tmpdir,
+                "settings": local_settings,
+            },
+        )
 
         srv_t = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_transcode))
         srv_p = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_preopt))
-        srv_m = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_mismatch))
+        srv_s = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_sec_local))
+        srv_u = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_unmounted))
         threads = [
             threading.Thread(target=srv_t.serve_forever, daemon=True),
             threading.Thread(target=srv_p.serve_forever, daemon=True),
-            threading.Thread(target=srv_m.serve_forever, daemon=True),
+            threading.Thread(target=srv_s.serve_forever, daemon=True),
+            threading.Thread(target=srv_u.serve_forever, daemon=True),
         ]
         for t in threads:
             t.start()
@@ -1005,23 +1020,25 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             os.environ["ENABLE_VAAPI"] = "false"
 
             sites = [
-                {"name": "local-transcode", "url": f"http://127.0.0.1:{srv_t.server_port}", "secret": state_transcode.secret},
-                {"name": "local-preopt", "url": f"http://127.0.0.1:{srv_p.server_port}", "secret": state_preopt.secret},
-                {"name": "mode-mismatch", "url": f"http://127.0.0.1:{srv_m.server_port}", "secret": state_mismatch.secret},
+                {"name": "primary", "url": f"http://127.0.0.1:{srv_t.server_port}", "secret": state_transcode.secret, "is_primary": True},
+                {"name": "local-preopt", "url": f"http://127.0.0.1:{srv_p.server_port}", "secret": state_preopt.secret, "is_primary": True},
+                {"name": "site-1", "url": f"http://127.0.0.1:{srv_s.server_port}", "secret": state_sec_local.secret, "is_primary": False},
             ]
             work_dir = os.path.join(self.tmpdir, "work-local")
             os.makedirs(work_dir, exist_ok=True)
 
+            cycle_state = {}
             ran = WORKER.run_poll_cycle(
                 sites,
                 "local-ci-worker",
                 int(time.time()),
                 work_dir,
                 WATCH_SCRIPT_PATH,
-                worker_mode="local",
                 uploads_dir=uploads_dir,
+                cycle_state=cycle_state,
             )
             self.assertTrue(ran)
+            self.assertTrue(cycle_state.get("has_local"))
 
             # Verify Case 1: Local transcode completed in-place with 0 HTTP downloads and 0 chunk uploads
             self.assertIsNone(state_transcode.failed)
@@ -1033,6 +1050,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             self.assertEqual(state_transcode.completed["poster_rel_path"], "2026/12/local_raw-poster.jpg")
             self.assertEqual(state_transcode.download_requests, 0)
             self.assertEqual(len(state_transcode.chunks), 0)
+            self.assertTrue(state_transcode.heartbeats[0].get("uploads_mounted"))
             self.assertTrue(os.path.isfile(os.path.join(sub_dir, "local_raw-poster.jpg")))
 
             probe_json = subprocess.check_output(
@@ -1056,11 +1074,29 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             self.assertEqual(len(state_preopt.chunks), 0)
             self.assertTrue(os.path.isfile(os.path.join(sub_dir, "local_preopt-poster.jpg")))
 
-            # Verify Case 3: Mode mismatch heartbeats with mode=local and skips claiming remote site's job
-            self.assertEqual(len(state_mismatch.heartbeats), 1)
-            self.assertEqual(state_mismatch.heartbeats[0].get("mode"), "local")
-            self.assertFalse(state_mismatch.claimed)
-            self.assertIsNone(state_mismatch.completed)
+            # Verify Case 3: Secondary site in Local Mode reports uploads_mounted=False and skips claiming
+            self.assertEqual(len(state_sec_local.heartbeats), 1)
+            self.assertIs(state_sec_local.heartbeats[0].get("uploads_mounted"), False)
+            self.assertFalse(state_sec_local.claimed)
+            self.assertIsNone(state_sec_local.completed)
+
+            # Verify Case 4: Primary site in Local Mode with unmounted uploads_dir reports uploads_mounted=False and skips claiming
+            missing_uploads = os.path.join(self.tmpdir, "does-not-exist-uploads")
+            unmounted_cycle = {}
+            ran_unmounted = WORKER.run_poll_cycle(
+                [{"name": "primary", "url": f"http://127.0.0.1:{srv_u.server_port}", "secret": state_unmounted.secret, "is_primary": True}],
+                "local-ci-worker",
+                int(time.time()),
+                work_dir,
+                WATCH_SCRIPT_PATH,
+                uploads_dir=missing_uploads,
+                cycle_state=unmounted_cycle,
+            )
+            self.assertFalse(ran_unmounted)
+            self.assertFalse(unmounted_cycle.get("has_local"))
+            self.assertEqual(len(state_unmounted.heartbeats), 1)
+            self.assertIs(state_unmounted.heartbeats[0].get("uploads_mounted"), False)
+            self.assertFalse(state_unmounted.claimed)
 
             # Verify ZERO .svopt or hidden state files were created anywhere in uploads_dir
             for root, dirs, files in os.walk(uploads_dir):
@@ -1075,8 +1111,10 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             srv_t.server_close()
             srv_p.shutdown()
             srv_p.server_close()
-            srv_m.shutdown()
-            srv_m.server_close()
+            srv_s.shutdown()
+            srv_s.server_close()
+            srv_u.shutdown()
+            srv_u.server_close()
 
 
 if __name__ == "__main__":

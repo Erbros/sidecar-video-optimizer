@@ -18,7 +18,7 @@ Automatically convert uploaded WordPress videos into smaller, universally playab
 
 ## Two Ways to Run It
 
-### Option 1: Local Sidecar (`MODE=local` — Same Server, Recommended when possible)
+### Option 1: Local Sidecar (Same Server — Recommended when possible)
 
 WordPress and the Docker container run on the same host and share the `wp-content/uploads` folder.
 
@@ -34,7 +34,7 @@ WordPress and the Docker container run on the same host and share the `wp-conten
 
 ---
 
-### Option 2: Remote Worker (`MODE=remote` — Separate Servers / Shared Hosting)
+### Option 2: Remote Worker (Separate Servers / Shared Hosting)
 
 WordPress runs anywhere (shared hosting, managed VPS, cloud server) and your Docker worker runs somewhere else (a home server, NAS, or separate GPU box).
 
@@ -46,7 +46,7 @@ WordPress runs anywhere (shared hosting, managed VPS, cloud server) and your Doc
 **Quick start:**
 1. Install and activate the plugin in WordPress, open **Settings → Sidecar Video Optimizer**, and set **Deployment Mode** to **Remote Worker**.
 2. Copy the **WordPress URL (`WP_URL`)**, **Shared Secret (`WP_SECRET`)**, and ready-made Compose snippet shown on the settings page (see also [docker-compose.remote.example.yml](docker-compose.remote.example.yml)).
-3. Start the worker container (`MODE=remote`) on your Docker host. It will appear as **Online** on your WordPress settings page within ~45 seconds.
+3. Start the worker container on your Docker host. It follows WordPress's Operating Mode automatically and will appear as **Online** within ~45 seconds.
 
 ## Hardware Acceleration (Optional)
 
@@ -56,15 +56,14 @@ WordPress runs anywhere (shared hosting, managed VPS, cloud server) and your Doc
 
 ## Environment Variables
 
-All video resolution, bitrate, quality (CRF/QP), audio bitrate, allowed format, and poster generation options are configured exclusively in WordPress (**Settings → Sidecar Video Optimizer**) and fetched automatically by the container over the authenticated REST API in both modes.
+Operating Mode (Local vs. Remote) as well as all video resolution, bitrate, quality (CRF/QP), audio bitrate, allowed format, and poster generation options are configured exclusively in WordPress (**Settings → Sidecar Video Optimizer**) and fetched automatically by the container over the authenticated REST API.
 
 The container only accepts the minimal infrastructure, hardware, and WordPress connection variables below:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `MODE` | `local` | `local` (REST queue + direct `/uploads` disk I/O) or `remote` (REST queue + HTTPS file transfer). |
-| `WP_URL` / `WP_SECRET` | `""` | WordPress site URL and shared 256-bit HMAC secret (required in both modes; also supports `WP_SECRET_FILE`). |
-| `WP_SITE_N_URL` / `WP_SITE_N_SECRET` | `""` | Additional WordPress sites sharing a Remote Mode worker (`WP_SITE_1_URL`, etc.; also supports `*_SECRET_FILE`). |
+| `WP_URL` / `WP_SECRET` | `""` | WordPress site URL and shared 256-bit HMAC secret (required; also supports `WP_SECRET_FILE`). |
+| `WP_SITE_N_URL` / `WP_SITE_N_SECRET` | `""` | Additional Remote Mode WordPress sites sharing this worker (`WP_SITE_1_URL`, etc.; also supports `*_SECRET_FILE`). |
 | `ALLOW_INSECURE_HTTP` | `false` | Allow plain `http://` for internal Docker networks (e.g. `http://wordpress`), private LAN, or VPN tunnels without TLS. |
 | `WORKER_ID` | `""` | Optional worker label shown in logs and WordPress status. |
 | `PUID` / `PGID` | `33` / `33` | UID/GID matching WordPress uploads ownership (`www-data` is `33:33`). |

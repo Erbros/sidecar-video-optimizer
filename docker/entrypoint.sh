@@ -1,14 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 
-MODE="$(printf '%s' "${MODE:-local}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
-if [ -z "$MODE" ]; then
-    MODE="local"
-fi
-if [ "$MODE" != "local" ] && [ "$MODE" != "remote" ]; then
-    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [WARN] [entrypoint] Unknown MODE='$MODE'; falling back to 'local'" >&2
-    MODE="local"
-fi
 PUID="${PUID:-33}"
 PGID="${PGID:-33}"
 UPLOADS_DIR="/uploads"
@@ -72,11 +64,8 @@ if [ "$(id -u)" -eq 0 ]; then
         log_warn "WORK_DIR $WORK_DIR is not writable by UID=$PUID GID=$PGID; check permissions."
     fi
 
-    if [ "$MODE" = "local" ]; then
-        if [ ! -d "$UPLOADS_DIR" ]; then
-            mkdir -p "$UPLOADS_DIR"
-        fi
-
+    # Only check /uploads permissions when a volume is mounted; do not create an empty /uploads dir.
+    if [ -d "$UPLOADS_DIR" ]; then
         if ! gosu "$RUN_USER" test -w "$UPLOADS_DIR"; then
             log_info "$UPLOADS_DIR is not writable by $RUN_USER ($PUID:$PGID); adjusting directory ownership..."
             chown "$PUID:$PGID" "$UPLOADS_DIR" || true
@@ -87,26 +76,21 @@ if [ "$(id -u)" -eq 0 ]; then
         fi
     fi
 
-    log_info "Dropping privileges to $RUN_USER ($PUID:$PGID) [MODE=$MODE]"
+    log_info "Dropping privileges to $RUN_USER ($PUID:$PGID)"
     if [ $# -eq 0 ] || [ "$1" = "/usr/local/bin/watch-videos.sh" ]; then
         exec gosu "$RUN_USER" python3 /usr/local/bin/remote-worker.py
     fi
     exec gosu "$RUN_USER" "$@"
 else
-    log_info "Running as non-root UID=$(id -u) GID=$(id -g) [MODE=$MODE]"
+    log_info "Running as non-root UID=$(id -u) GID=$(id -g)"
     if [ ! -d "$WORK_DIR" ]; then
         mkdir -p "$WORK_DIR" || true
     fi
     if [ ! -w "$WORK_DIR" ]; then
         log_warn "WORK_DIR $WORK_DIR is not writable by UID=$(id -u) GID=$(id -g)."
     fi
-    if [ "$MODE" = "local" ]; then
-        if [ ! -d "$UPLOADS_DIR" ]; then
-            mkdir -p "$UPLOADS_DIR" || true
-        fi
-        if [ ! -w "$UPLOADS_DIR" ]; then
-            log_warn "$UPLOADS_DIR is not writable by UID=$(id -u) GID=$(id -g)."
-        fi
+    if [ -d "$UPLOADS_DIR" ] && [ ! -w "$UPLOADS_DIR" ]; then
+        log_warn "$UPLOADS_DIR is not writable by UID=$(id -u) GID=$(id -g)."
     fi
     if [ $# -eq 0 ] || [ "$1" = "/usr/local/bin/watch-videos.sh" ]; then
         exec python3 /usr/local/bin/remote-worker.py

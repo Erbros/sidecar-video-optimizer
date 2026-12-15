@@ -28,8 +28,7 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
 
 COPY entrypoint.sh watch-videos.sh remote-worker.py /usr/local/bin/
 
-ENV MODE=local \
-    PUID=33 \
+ENV PUID=33 \
     PGID=33 \
     ALLOW_INSECURE_HTTP=false \
     WORKER_ID="" \

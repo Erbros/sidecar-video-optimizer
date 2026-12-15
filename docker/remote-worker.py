@@ -91,9 +91,9 @@ def get_max_download_bytes():
     return DEFAULT_MAX_DOWNLOAD_BYTES
 
 
-def resolve_worker_mode():
-    mode = os.environ.get("MODE", "local").strip().lower()
-    return "remote" if mode == "remote" else "local"
+def is_uploads_mounted(uploads_dir):
+    """Return True when a shared uploads directory is present/mounted inside the container."""
+    return bool(uploads_dir) and os.path.isdir(uploads_dir)
 
 
 def cleanup_orphaned_local_tmp_files(uploads_dir):
@@ -180,7 +180,7 @@ def load_sites_from_env(allow_insecure_http=None):
         if not primary_url or not primary_secret:
             raise ValueError("Both WP_URL and WP_SECRET (or WP_SECRET_FILE) must be set together.")
         norm_url = normalize_site_url(primary_url, allow_insecure_http=allow_insecure_http)
-        sites.append({"name": "primary", "url": norm_url, "secret": primary_secret})
+        sites.append({"name": "primary", "url": norm_url, "secret": primary_secret, "is_primary": True})
         seen_urls.add(norm_url)
 
     numbered = {}
@@ -205,7 +205,7 @@ def load_sites_from_env(allow_insecure_http=None):
         if norm_url in seen_urls:
             log_msg("WARN", f"Duplicate site URL ignored for {url_key}: {norm_url}")
             continue
-        sites.append({"name": f"site-{idx}", "url": norm_url, "secret": site_secret})
+        sites.append({"name": f"site-{idx}", "url": norm_url, "secret": site_secret, "is_primary": False})
         seen_urls.add(norm_url)
 
     if not sites:
@@ -1114,9 +1114,11 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_mode="remote", uploads_dir=DEFAULT_UPLOADS_DIR):
-    """Heartbeat all sites and claim/process at most one job per site pass; return True if any job ran."""
+def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads_dir=DEFAULT_UPLOADS_DIR, cycle_state=None):
+    """Heartbeat all sites, follow each site's WordPress-configured mode, and claim/process at most one job per site pass."""
     processed_any = False
+    has_local_site = False
+    uploads_mounted = is_uploads_mounted(uploads_dir)
     hw = detect_hw_accel()
     vaapi_device = os.environ.get("VAAPI_DEVICE", "/dev/dri/renderD128")
     cpu_cores = os.environ.get("CPU_CORES", "") or "all"
@@ -1125,6 +1127,9 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_
         if STOP_EVENT.is_set():
             break
 
+        is_primary = bool(site.get("is_primary", True))
+        site_uploads_mounted = uploads_mounted if is_primary else False
+
         try:
             hb = request_json(
                 site,
@@ -1132,7 +1137,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_
                 f"{REST_NAMESPACE}/worker/heartbeat",
                 payload={
                     "worker_id": worker_id,
-                    "mode": worker_mode,
+                    "uploads_mounted": site_uploads_mounted,
                     "state": "idle",
                     "vaapi_available": hw["vaapi_available"],
                     "vaapi_vendor": hw["vaapi_vendor"],
@@ -1149,13 +1154,23 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_
             log_msg("WARN", f"[{site['name']}] Heartbeat failed: {exc}")
             continue
 
-        site_mode = str(hb.get("mode") or "").strip().lower()
-        if site_mode in ("local", "remote") and site_mode != worker_mode:
-            log_msg(
-                "WARN",
-                f"[{site['name']}] Mode mismatch: WordPress is set to MODE={site_mode} while container is running MODE={worker_mode}; skipping job claim.",
-            )
-            continue
+        raw_site_mode = str(hb.get("mode") or "remote").strip().lower()
+        site_mode = "local" if raw_site_mode == "local" else "remote"
+
+        if site_mode == "local":
+            if not is_primary:
+                log_msg(
+                    "WARN",
+                    f"[{site['name']}] Secondary site is configured for Local Mode, but {uploads_dir} is reserved for the primary WP_URL site. Switch this site to Remote Mode; skipping job claim.",
+                )
+                continue
+            if not uploads_mounted:
+                log_msg(
+                    "WARN",
+                    f"[{site['name']}] WordPress is set to Local Mode, but {uploads_dir} is not mounted in this container. Mount wp-content/uploads:{uploads_dir} or switch WordPress to Remote Mode; skipping job claim.",
+                )
+                continue
+            has_local_site = True
 
         if not hb.get("enabled", True):
             continue
@@ -1169,7 +1184,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_
                 site,
                 "POST",
                 f"{REST_NAMESPACE}/worker/claim",
-                payload={"worker_id": worker_id, "mode": worker_mode},
+                payload={"worker_id": worker_id, "mode": site_mode},
                 worker_id=worker_id,
                 timeout=20,
             )
@@ -1186,9 +1201,12 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, worker_
                 worker_id,
                 work_dir,
                 watch_script,
-                worker_mode=worker_mode,
+                worker_mode=site_mode,
                 uploads_dir=uploads_dir,
             )
+
+    if isinstance(cycle_state, dict):
+        cycle_state["has_local"] = has_local_site
 
     return processed_any
 
@@ -1205,8 +1223,8 @@ def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    worker_mode = resolve_worker_mode()
     uploads_dir = os.environ.get("UPLOADS_DIR", DEFAULT_UPLOADS_DIR)
+    uploads_mounted = is_uploads_mounted(uploads_dir)
 
     try:
         sites = load_sites_from_env()
@@ -1214,15 +1232,9 @@ def main():
         log_msg("ERROR", str(exc))
         sys.exit(1)
 
-    if worker_mode == "local" and not os.path.isdir(uploads_dir):
-        log_msg("ERROR", f"MODE=local requires WordPress uploads mounted at {uploads_dir}.")
-        sys.exit(1)
-
     worker_id = resolve_worker_id()
     work_dir = DEFAULT_WORK_DIR
     watch_script = os.environ.get("WATCH_SCRIPT", DEFAULT_WATCH_SCRIPT)
-    poll_active = LOCAL_POLL_INTERVAL if worker_mode == "local" else DEFAULT_POLL_INTERVAL
-    poll_idle = LOCAL_POLL_IDLE_INTERVAL if worker_mode == "local" else DEFAULT_POLL_IDLE_INTERVAL
     started_at = int(time.time())
 
     os.makedirs(work_dir, exist_ok=True)
@@ -1232,17 +1244,18 @@ def main():
         if entry.startswith("job-"):
             shutil.rmtree(os.path.join(work_dir, entry), ignore_errors=True)
 
-    if worker_mode == "local":
+    if uploads_mounted:
         cleanup_orphaned_local_tmp_files(uploads_dir)
 
     hw = detect_hw_accel()
     site_list = ", ".join(f"{s['name']}={s['url']}" for s in sites)
     log_msg(
         "INFO",
-        f"Starting {worker_mode} worker '{worker_id}' for {len(sites)} site(s) ({site_list}) HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
+        f"Starting worker '{worker_id}' for {len(sites)} site(s) ({site_list}) uploads_mounted={uploads_mounted} HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
     )
 
     last_active_at = 0.0
+    cycle_state = {"has_local": uploads_mounted}
     while not STOP_EVENT.is_set():
         ran_job = run_poll_cycle(
             sites,
@@ -1250,8 +1263,8 @@ def main():
             started_at,
             work_dir,
             watch_script,
-            worker_mode=worker_mode,
             uploads_dir=uploads_dir,
+            cycle_state=cycle_state,
         )
         if STOP_EVENT.is_set():
             break
@@ -1262,23 +1275,31 @@ def main():
             # Check immediately if another job is already queued
             continue
 
+        has_local = bool(cycle_state.get("has_local"))
+        poll_active = LOCAL_POLL_INTERVAL if has_local else DEFAULT_POLL_INTERVAL
+        poll_idle = LOCAL_POLL_IDLE_INTERVAL if has_local else DEFAULT_POLL_IDLE_INTERVAL
         delay = poll_active if (last_active_at > 0 and (now - last_active_at) < 300) else poll_idle
         STOP_EVENT.wait(delay)
 
     for site in sites:
+        is_primary = bool(site.get("is_primary", True))
         try:
             request_json(
                 site,
                 "POST",
                 f"{REST_NAMESPACE}/worker/heartbeat",
-                payload={"worker_id": worker_id, "mode": worker_mode, "state": "stopped"},
+                payload={
+                    "worker_id": worker_id,
+                    "uploads_mounted": uploads_mounted if is_primary else False,
+                    "state": "stopped",
+                },
                 worker_id=worker_id,
                 timeout=5,
             )
         except Exception:
             pass
 
-    log_msg("INFO", f"{worker_mode.capitalize()} worker stopped cleanly.")
+    log_msg("INFO", "Worker stopped cleanly.")
 
 
 if __name__ == "__main__":

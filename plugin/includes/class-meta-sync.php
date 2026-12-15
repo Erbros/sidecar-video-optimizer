@@ -837,8 +837,8 @@ class SVOPT_Meta_Sync {
 
 		$result = array(
 			'mode'                  => $mode,
-			'worker_mode'           => '',
-			'mode_mismatch'         => false,
+			'uploads_mounted'       => null,
+			'uploads_missing'       => false,
 			'online'                => false,
 			'state'                 => 'offline',
 			'worker_id'             => '',
@@ -863,19 +863,18 @@ class SVOPT_Meta_Sync {
 			return $result;
 		}
 
-		$updated_at    = (int) $data['updated_at'];
-		$heartbeat_age = max( 0, time() - $updated_at );
-		$raw_state     = isset( $data['state'] ) ? sanitize_key( (string) $data['state'] ) : 'idle';
-		$online        = ( $heartbeat_age <= 120 ) && ( 'stopped' !== $raw_state );
-		$worker_mode   = isset( $data['worker_mode'] ) ? sanitize_key( (string) $data['worker_mode'] ) : '';
-		if ( ! in_array( $worker_mode, array( 'local', 'remote' ), true ) ) {
-			$worker_mode = '';
-		}
+		$updated_at      = (int) $data['updated_at'];
+		$heartbeat_age   = max( 0, time() - $updated_at );
+		$raw_state       = isset( $data['state'] ) ? sanitize_key( (string) $data['state'] ) : 'idle';
+		$online          = ( $heartbeat_age <= 120 ) && ( 'stopped' !== $raw_state );
+		$uploads_mounted = array_key_exists( 'uploads_mounted', $data ) && null !== $data['uploads_mounted']
+			? (bool) $data['uploads_mounted']
+			: null;
 
 		$result['online']                = $online;
 		$result['state']                 = $online ? $raw_state : 'offline';
-		$result['worker_mode']           = $worker_mode;
-		$result['mode_mismatch']         = ( $online && '' !== $worker_mode && $worker_mode !== $mode );
+		$result['uploads_mounted']       = $uploads_mounted;
+		$result['uploads_missing']       = ( $online && 'local' === $mode && false === $uploads_mounted );
 		$result['worker_id']             = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
 		$result['current_file']          = isset( $data['current_file'] ) ? sanitize_text_field( (string) $data['current_file'] ) : '';
 		$result['current_codec']         = isset( $data['current_codec'] ) ? sanitize_text_field( (string) $data['current_codec'] ) : '';

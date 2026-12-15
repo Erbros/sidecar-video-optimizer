@@ -362,11 +362,11 @@ class SVOPT_Remote_API {
 	public function handle_heartbeat( WP_REST_Request $request ) {
 		$params      = $request->get_json_params();
 		$params      = is_array( $params ) ? $params : array();
-		$settings    = svopt_get_settings();
-		$mode        = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-		$worker_id   = $this->get_worker_id( $request );
-		$worker_mode = isset( $params['mode'] ) ? sanitize_key( (string) $params['mode'] ) : '';
-		$raw_state   = isset( $params['state'] ) ? sanitize_key( (string) $params['state'] ) : 'idle';
+		$settings        = svopt_get_settings();
+		$mode            = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$worker_id       = $this->get_worker_id( $request );
+		$uploads_mounted = array_key_exists( 'uploads_mounted', $params ) ? ! empty( $params['uploads_mounted'] ) : null;
+		$raw_state       = isset( $params['state'] ) ? sanitize_key( (string) $params['state'] ) : 'idle';
 		if ( empty( $settings['enabled'] ) && 'processing' !== $raw_state ) {
 			$raw_state = 'paused';
 		}
@@ -374,7 +374,7 @@ class SVOPT_Remote_API {
 		$update = array(
 			'state'           => $raw_state,
 			'worker_id'       => $worker_id,
-			'worker_mode'     => in_array( $worker_mode, array( 'local', 'remote' ), true ) ? $worker_mode : '',
+			'uploads_mounted' => $uploads_mounted,
 			'vaapi_available' => ! empty( $params['vaapi_available'] ),
 			'vaapi_vendor'    => isset( $params['vaapi_vendor'] ) ? sanitize_key( (string) $params['vaapi_vendor'] ) : '',
 			'nvenc_available' => ! empty( $params['nvenc_available'] ),

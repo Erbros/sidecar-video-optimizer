@@ -438,45 +438,43 @@
 			subline = isRemote
 				? sprintf(
 						/* translators: %s: elapsed time since remote worker was last seen */
-						__( 'Last seen %s ago — ensure the Docker container is running with MODE=remote, WP_URL, and WP_SECRET.', 'sidecar-video-optimizer' ),
+						__( 'Last seen %s ago — ensure the Docker container is running with WP_URL and WP_SECRET.', 'sidecar-video-optimizer' ),
 						formatElapsed( sidecar.heartbeat_age )
 				  )
 				: sprintf(
 						/* translators: %s: elapsed time since local sidecar was last seen */
-						__( 'Last seen %s ago — ensure the Docker container is running with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
+						__( 'Last seen %s ago — ensure the Docker container is running with WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
 						formatElapsed( sidecar.heartbeat_age )
 				  );
 		} else {
 			subline = isRemote
 				? __(
-						'Start your Docker worker with MODE=remote, WP_URL, and WP_SECRET (see connection details below).',
+						'Start your Docker worker with WP_URL and WP_SECRET (see connection details below).',
 						'sidecar-video-optimizer'
 				  )
 				: __(
-						'Start your Docker sidecar with MODE=local, WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).',
+						'Start your Docker sidecar with WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).',
 						'sidecar-video-optimizer'
 				  );
 		}
 		setText( 'svopt-status-subline', subline );
 
-		var mismatchBox = byId( 'svopt-mode-mismatch' );
-		if ( mismatchBox ) {
-			var mismatchP = mismatchBox.querySelector( 'p' );
-			if ( sidecar.mode_mismatch && sidecar.worker_mode ) {
-				if ( mismatchP ) {
-					mismatchP.textContent = sprintf(
-						/* translators: 1: WordPress operating mode (local/remote), 2: connected container mode (local/remote) */
-						__( 'Mode mismatch: WordPress is set to MODE=%1$s while the connected Docker container is running MODE=%2$s. Jobs will not be claimed until both match.', 'sidecar-video-optimizer' ),
-						sidecar.mode || 'local',
-						sidecar.worker_mode
+		var uploadsBox = byId( 'svopt-uploads-missing' );
+		if ( uploadsBox ) {
+			var uploadsP = uploadsBox.querySelector( 'p' );
+			if ( sidecar.uploads_missing ) {
+				if ( uploadsP ) {
+					uploadsP.textContent = __(
+						'WordPress is set to Local Mode, but the connected Docker container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote Worker below.',
+						'sidecar-video-optimizer'
 					);
 				}
-				mismatchBox.hidden = false;
+				uploadsBox.hidden = false;
 			} else {
-				if ( mismatchP ) {
-					mismatchP.textContent = '';
+				if ( uploadsP ) {
+					uploadsP.textContent = '';
 				}
-				mismatchBox.hidden = true;
+				uploadsBox.hidden = true;
 			}
 		}
 

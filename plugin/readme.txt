@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.0.0
+Stable tag: 3.0.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -49,9 +49,9 @@ The companion Docker container source code and setup templates are available at 
 Choose the mode matching your hosting setup:
 
 * **Local Sidecar (WordPress + Docker on the same server):**
-  Copy the `WP_URL`, one-time `WP_SECRET`, and Compose snippet from **Settings → Sidecar Video Optimizer**, and deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with `MODE=local` and your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
+  Copy the `WP_URL`, one-time `WP_SECRET`, and Compose snippet from **Settings → Sidecar Video Optimizer**, and deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
 * **Remote Worker (WordPress and Docker on different servers / shared hosting):**
-  Switch **Deployment Mode** to **Remote Worker** on the plugin settings page, then copy the generated `docker-compose` snippet (`MODE=remote` with your `WP_URL` and `WP_SECRET`) to your Docker host and start the container.
+  Switch **Deployment Mode** to **Remote Worker** on the plugin settings page, then copy the generated `docker-compose` snippet (with your `WP_URL` and `WP_SECRET`) to your Docker host and start the container. The container automatically follows your WordPress Operating Mode setting.
 
 Once running, the status banner on **Settings → Sidecar Video Optimizer** will change to **Online**.
 
@@ -70,6 +70,9 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 3.0.1 =
+* Removed the redundant `MODE` environment variable from the Docker container; the worker now automatically follows the Operating Mode configured in WordPress Settings, detects whether `/uploads` is mounted, surfaces a dashboard notice if Local Mode is selected without `/uploads` mounted, and keeps secondary multi-site entries isolated to Remote Mode.
 
 = 3.0.0 =
 * Unified Local Sidecar (`MODE=local`) and Remote Worker (`MODE=remote`) on the same authenticated REST API, database job queue, and Docker worker while keeping direct `/uploads` disk I/O (zero HTTP video transfer) in Local Mode.
@@ -105,6 +108,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.0.1 =
+The Docker container no longer requires a MODE environment variable and now follows the Operating Mode configured in WordPress Settings automatically.
 
 = 3.0.0 =
 Local Sidecar now uses the same authenticated REST queue as Remote Mode (no .svopt files in uploads). Update both the plugin and container together and add WP_URL and WP_SECRET from Settings to your local Docker Compose config.
