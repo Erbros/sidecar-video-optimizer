@@ -471,16 +471,23 @@ class SVOPT_Remote_API {
 				continue;
 			}
 
-			$precheck          = SVOPT_Upload_Handler::evaluate_remote_precheck( $abs_path, $settings );
-			$mp4_meta          = is_array( $precheck['meta'] ) ? $precheck['meta'] : array();
-			$raw_skip_reason   = (string) ( $precheck['reason'] ?? '' );
-			$already_optimized = ( 'wp_optimized_tag' === $raw_skip_reason )
-				|| ( 'remote' === $mode && 'remote_bitrate_fast_path' === $raw_skip_reason );
-			$skip_reason       = $already_optimized ? $raw_skip_reason : '';
+			$already_optimized = false;
+			$skip_reason       = '';
+			$width             = 0;
+			$height            = 0;
+			$duration          = 0.0;
 
-			$width    = (int) ( $mp4_meta['width'] ?? 0 );
-			$height   = (int) ( $mp4_meta['height'] ?? 0 );
-			$duration = (float) ( $mp4_meta['duration'] ?? 0.0 );
+			// Only short-circuit in Remote Mode (to save WAN transfer). In Local Mode the
+			// sidecar probes the file directly on disk via ffprobe for exact stream bitrates.
+			if ( 'remote' === $mode ) {
+				$precheck          = SVOPT_Upload_Handler::evaluate_remote_precheck( $abs_path, $settings );
+				$mp4_meta          = is_array( $precheck['meta'] ) ? $precheck['meta'] : array();
+				$already_optimized = ! empty( $precheck['skip'] );
+				$skip_reason       = $already_optimized ? (string) ( $precheck['reason'] ?? '' ) : '';
+				$width             = (int) ( $mp4_meta['width'] ?? 0 );
+				$height            = (int) ( $mp4_meta['height'] ?? 0 );
+				$duration          = (float) ( $mp4_meta['duration'] ?? 0.0 );
+			}
 
 			if ( $already_optimized && ( $width <= 0 || $height <= 0 || $duration <= 0.0 ) ) {
 				$att_meta = wp_get_attachment_metadata( (int) $candidate['attachment_id'] );

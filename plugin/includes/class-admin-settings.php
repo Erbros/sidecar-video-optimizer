@@ -211,7 +211,7 @@ class SVOPT_Admin_Settings {
 			0.5,
 			50,
 			0.5,
-			__( 'Skip re-encoding and approve existing H.264 MP4 uploads directly when their bitrate is at or below this threshold (0.5–50 Mbps; default 6.0 Mbps).', 'sidecar-video-optimizer' )
+			__( 'Skip re-encoding for already-compliant H.264 MP4s (both new uploads and re-checked videos) at or below this video bitrate (0.5–50 Mbps; default 6.0 Mbps). Keep this at or above Transcode Max Bitrate to avoid re-encoding clips already close to your target.', 'sidecar-video-optimizer' )
 		);
 		$this->add_number_field(
 			'crf',
@@ -236,7 +236,7 @@ class SVOPT_Admin_Settings {
 			0.5,
 			50,
 			0.5,
-			__( 'Maximum video bitrate ceiling during CPU and GPU transcoding (0.5–50 Mbps; default 6.0 Mbps). Prevents re-encoded files from growing oversized.', 'sidecar-video-optimizer' )
+			__( 'Maximum video bitrate ceiling when transcoding (0.5–50 Mbps; default 6.0 Mbps). Applies only when a video needs re-encoding (non-H.264, oversized resolution, or bitrate above Fast-Path Max Bitrate).', 'sidecar-video-optimizer' )
 		);
 		$this->add_checkbox_field(
 			'prefer_vaapi',

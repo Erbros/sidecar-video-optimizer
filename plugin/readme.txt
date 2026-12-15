@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.0.1
+Stable tag: 3.0.2
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,12 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 
 == Changelog ==
 
+= 3.0.2 =
+* Fixed Force Re-check and bitrate limit evaluation: removed hidden `+8% + 256 kbps` bitrate slack so `Fast-Path Max Bitrate` checks exact video stream bitrate (only accounting for audio bitrate + container overhead when falling back to container bitrate).
+* Unified fast-path eligibility so both newly uploaded H.264 MP4s and previously `wp-optimized` MP4s check against `Fast-Path Max Bitrate` consistently, while `Transcode Max Bitrate` strictly controls the encoder ceiling when transcoding.
+* Restricted PHP MP4 pre-check short-circuiting to Remote Mode so Local Mode always inspects videos directly on disk with `ffprobe` and logs exact resolution and bitrate decisions.
+* Clarified the Settings UI descriptions for **Fast-Path Max Bitrate** and **Transcode Max Bitrate**.
+
 = 3.0.1 =
 * Removed the redundant `MODE` environment variable from the Docker container; the worker now automatically follows the Operating Mode configured in WordPress Settings, detects whether `/uploads` is mounted, surfaces a dashboard notice if Local Mode is selected without `/uploads` mounted, and keeps secondary multi-site entries isolated to Remote Mode.
 
@@ -108,6 +114,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.0.2 =
+Enforces exact Fast-Path Max Bitrate checks consistently for both new uploads and Force Re-check, runs direct ffprobe inspection in Local Mode, and clarifies bitrate setting descriptions.
 
 = 3.0.1 =
 The Docker container no longer requires a MODE environment variable and now follows the Operating Mode configured in WordPress Settings automatically.

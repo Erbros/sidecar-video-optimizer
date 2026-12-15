@@ -666,11 +666,58 @@ has_wp_optimized_tag() {
     esac
 }
 
+parse_bitrate_bps() {
+    local raw="$1"
+    local num
+    num="$(printf '%s' "$raw" | tr -cd '0-9')"
+    if [ -z "$num" ] || [ "$num" -le 0 ] 2>/dev/null; then
+        printf '0'
+        return 0
+    fi
+    case "$raw" in
+        *k|*K) printf '%s' "$(( num * 1000 ))" ;;
+        *m|*M) printf '%s' "$(( num * 1000000 ))" ;;
+        *) printf '%s' "$num" ;;
+    esac
+}
+
+bitrate_within_cap() {
+    local cap="$1"
+    local v_br="$2"
+    local fmt_br="$3"
+    local has_audio="${4:-true}"
+    local a_br="${5:-0}"
+
+    if [ "${v_br:-0}" -gt 0 ] 2>/dev/null; then
+        [ "$v_br" -le "$cap" ] 2>/dev/null
+        return $?
+    fi
+
+    if [ "${fmt_br:-0}" -gt 0 ] 2>/dev/null; then
+        local audio_allowance=0
+        if [ "$has_audio" = "true" ]; then
+            if [ "${a_br:-0}" -gt 0 ] 2>/dev/null; then
+                audio_allowance="$a_br"
+            else
+                audio_allowance="$(parse_bitrate_bps "$CFG_AUDIO_BITRATE")"
+                [ "$audio_allowance" -gt 0 ] 2>/dev/null || audio_allowance=128000
+            fi
+        fi
+        local fmt_limit=$(( cap + audio_allowance + 32000 ))
+        [ "$fmt_br" -le "$fmt_limit" ] 2>/dev/null
+        return $?
+    fi
+
+    return 1
+}
+
 wp_optimized_within_limits() {
     local w="$1"
     local h="$2"
     local v_br="$3"
     local fmt_br="$4"
+    local has_audio="${5:-true}"
+    local a_br="${6:-0}"
 
     if [ "${w:-0}" -le 0 ] 2>/dev/null || [ "${h:-0}" -le 0 ] 2>/dev/null; then
         return 1
@@ -697,18 +744,8 @@ wp_optimized_within_limits() {
         return 1
     fi
 
-    local effective_cap="$CFG_MAX_BITRATE"
-    if [ "${CFG_TRANSCODE_MAX_BITRATE:-0}" -gt 0 ] 2>/dev/null && [ "$CFG_TRANSCODE_MAX_BITRATE" -lt "$effective_cap" ] 2>/dev/null; then
-        effective_cap="$CFG_TRANSCODE_MAX_BITRATE"
-    fi
-
-    local wp_opt_video_limit=$(( effective_cap * 108 / 100 ))
-    local wp_opt_fmt_limit=$(( wp_opt_video_limit + 256000 ))
-
-    if [ "${v_br:-0}" -gt 0 ] 2>/dev/null; then
-        [ "$v_br" -le "$wp_opt_video_limit" ] 2>/dev/null || return 1
-    elif [ "${fmt_br:-0}" -gt 0 ] 2>/dev/null; then
-        [ "$fmt_br" -le "$wp_opt_fmt_limit" ] 2>/dev/null || return 1
+    if [ "${v_br:-0}" -gt 0 ] 2>/dev/null || [ "${fmt_br:-0}" -gt 0 ] 2>/dev/null; then
+        bitrate_within_cap "$CFG_MAX_BITRATE" "$v_br" "$fmt_br" "$has_audio" "$a_br" || return 1
     fi
 
     return 0
@@ -921,8 +958,8 @@ process_video() {
     v_width="$(printf '%s' "$v_stream" | jq -r '.width // 0')"
     v_height="$(printf '%s' "$v_stream" | jq -r '.height // 0')"
     v_color_range="$(to_lower "$(printf '%s' "$v_stream" | jq -r '.color_range // ""')")"
-    v_bit_rate="$(printf '%s' "$v_stream" | jq -r '(.bit_rate // "0") | tonumber? // 0')"
-    fmt_bit_rate="$(printf '%s' "$probe_json" | jq -r '(.format.bit_rate // "0") | tonumber? // 0')"
+    v_bit_rate="$(printf '%s' "$v_stream" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor')"
+    fmt_bit_rate="$(printf '%s' "$probe_json" | jq -r '((.format.bit_rate // "0") | tonumber? // 0) | floor')"
     bit_rate="$v_bit_rate"
     if [ "$bit_rate" -le 0 ] 2>/dev/null; then
         bit_rate="$fmt_bit_rate"
@@ -939,17 +976,19 @@ process_video() {
     rotation="$(normalize_rotation "$raw_rotation")"
 
     # First audio stream
-    local a_stream has_audio a_codec a_channels a_sample_rate
+    local a_stream has_audio a_codec a_channels a_sample_rate a_bit_rate
     a_stream="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="audio")][0] // empty')"
     has_audio="false"
     a_codec=""
     a_channels="0"
     a_sample_rate="0"
+    a_bit_rate="0"
     if [ -n "$a_stream" ]; then
         has_audio="true"
         a_codec="$(to_lower "$(printf '%s' "$a_stream" | jq -r '.codec_name // ""')")"
         a_channels="$(printf '%s' "$a_stream" | jq -r '(.channels // 0) | tonumber? // 0')"
         a_sample_rate="$(printf '%s' "$a_stream" | jq -r '(.sample_rate // "0") | tonumber? // 0')"
+        a_bit_rate="$(printf '%s' "$a_stream" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor')"
     fi
 
     local dir base ext base_no_ext
@@ -996,8 +1035,8 @@ process_video() {
     fi
 
     if [ "$ext" = "mp4" ] && has_wp_optimized_tag "$probe_json"; then
-        if wp_optimized_within_limits "$v_width" "$v_height" "$v_bit_rate" "$fmt_bit_rate"; then
-            log_msg "INFO" "Already tagged wp-optimized and within current limits, recording signature and syncing metadata: $rel_path"
+        if wp_optimized_within_limits "$v_width" "$v_height" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate"; then
+            log_msg "INFO" "Already tagged wp-optimized and within fast-path limits (${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}), recording signature and syncing metadata: $rel_path"
             record_processed_sig "$rel_path" "$current_size" "$current_mtime"
 
             local opt_poster opt_poster_rel="" opt_mtime
@@ -1023,7 +1062,7 @@ process_video() {
             fi
             return 0
         fi
-        log_msg "INFO" "Previously wp-optimized file exceeds current limits (${v_width}x${v_height} vs ${target_max_w}x${target_max_h}, bitrate=${bit_rate} vs max=${CFG_MAX_BITRATE}/${CFG_TRANSCODE_MAX_BITRATE}); re-optimizing: $rel_path"
+        log_msg "INFO" "Previously wp-optimized file exceeds fast-path limits (${v_width}x${v_height} vs ${target_max_w}x${target_max_h}, bitrate=${bit_rate} vs max=${CFG_MAX_BITRATE}); re-optimizing: $rel_path"
     fi
 
     local out_w out_h
@@ -1046,13 +1085,20 @@ process_video() {
             local target_probe
             target_probe="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_format -show_streams -- "$target_file" 2>/dev/null || true)"
             if [ -n "$target_probe" ] && has_wp_optimized_tag "$target_probe"; then
-                local tgt_v tgt_w tgt_h tgt_v_br tgt_fmt_br tgt_dur tgt_size tgt_mtime
+                local tgt_v tgt_a tgt_w tgt_h tgt_v_br tgt_fmt_br tgt_has_audio tgt_a_br tgt_dur tgt_size tgt_mtime
                 tgt_v="$(printf '%s' "$target_probe" | jq -c '[.streams[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
+                tgt_a="$(printf '%s' "$target_probe" | jq -c '[.streams[] | select(.codec_type=="audio")][0] // empty')"
                 tgt_w="$(printf '%s' "$tgt_v" | jq -r '.width // 0' 2>/dev/null || echo 0)"
                 tgt_h="$(printf '%s' "$tgt_v" | jq -r '.height // 0' 2>/dev/null || echo 0)"
-                tgt_v_br="$(printf '%s' "$tgt_v" | jq -r '(.bit_rate // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
-                tgt_fmt_br="$(printf '%s' "$target_probe" | jq -r '(.format.bit_rate // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
-                if wp_optimized_within_limits "$tgt_w" "$tgt_h" "$tgt_v_br" "$tgt_fmt_br"; then
+                tgt_v_br="$(printf '%s' "$tgt_v" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor' 2>/dev/null || echo 0)"
+                tgt_fmt_br="$(printf '%s' "$target_probe" | jq -r '((.format.bit_rate // "0") | tonumber? // 0) | floor' 2>/dev/null || echo 0)"
+                tgt_has_audio="false"
+                tgt_a_br="0"
+                if [ -n "$tgt_a" ]; then
+                    tgt_has_audio="true"
+                    tgt_a_br="$(printf '%s' "$tgt_a" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor' 2>/dev/null || echo 0)"
+                fi
+                if wp_optimized_within_limits "$tgt_w" "$tgt_h" "$tgt_v_br" "$tgt_fmt_br" "$tgt_has_audio" "$tgt_a_br"; then
                     log_msg "INFO" "Target MP4 already exists and is optimized within current limits, syncing source $rel_path -> $target_rel_path"
                     tgt_dur="$(printf '%s' "$target_probe" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
                     tgt_size="$(get_file_size "$target_file")"
@@ -1107,10 +1153,12 @@ process_video() {
     fi
 
     local fast_path_ok="$format_compatible"
-    if [ "$bit_rate" -le 0 ] 2>/dev/null || [ "$bit_rate" -gt "$CFG_MAX_BITRATE" ] 2>/dev/null; then fast_path_ok="false"; fi
+    if ! bitrate_within_cap "$CFG_MAX_BITRATE" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate"; then
+        fast_path_ok="false"
+    fi
 
     if [ "$fast_path_ok" = "true" ]; then
-        log_msg "INFO" "Fast-path approved (already compliant): $target_rel_path"
+        log_msg "INFO" "Fast-path approved (already compliant, ${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}): $target_rel_path"
         local cur_mtime
         cur_mtime="$(get_file_mtime "$target_file")"
         record_processed_sig "$target_rel_path" "$current_size" "$cur_mtime"

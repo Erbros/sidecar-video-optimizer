@@ -284,10 +284,10 @@ class SVOPT_Upload_Handler {
 		$rel_path = ltrim( str_replace( '\\', '/', (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) ), '/' );
 		$abs_path = svopt_resolve_upload_path( $rel_path, true );
 
-		if ( '' !== $abs_path && file_exists( $abs_path ) ) {
-			$precheck  = self::evaluate_remote_precheck( $abs_path, $settings );
-			$is_remote = ( 'remote' === ( $settings['mode'] ?? 'local' ) );
-			$can_fast  = ( 'wp_optimized_tag' === $precheck['reason'] ) || ( $is_remote && 'remote_bitrate_fast_path' === $precheck['reason'] );
+		$is_remote = ( 'remote' === ( $settings['mode'] ?? 'local' ) );
+		if ( $is_remote && '' !== $abs_path && file_exists( $abs_path ) ) {
+			$precheck = self::evaluate_remote_precheck( $abs_path, $settings );
+			$can_fast = ! empty( $precheck['skip'] );
 
 			if ( $can_fast ) {
 				$existing_thumb_id   = (int) get_post_thumbnail_id( $attachment_id );
@@ -383,10 +383,13 @@ class SVOPT_Upload_Handler {
 		$max_w      = ( $height > $width ) ? $short_edge : $long_edge;
 		$max_h      = ( $height > $width ) ? $long_edge : $short_edge;
 
-		$max_bitrate   = max( 500000, (int) ( $settings['max_bitrate'] ?? 6000000 ) );
-		$transcode_cap = max( 500000, (int) ( $settings['transcode_max_bitrate'] ?? $max_bitrate ) );
-		$effective_cap = min( $max_bitrate, $transcode_cap );
-		$tag_cap_bps   = (int) round( $effective_cap * 1.08 ) + 256000;
+		$max_bitrate = max( 500000, (int) ( $settings['max_bitrate'] ?? 6000000 ) );
+		// PHP only knows total container bitrate (filesize * 8 / duration), so allow only
+		// the configured audio track bitrate (when audio is present) plus small MP4 mux overhead.
+		$audio_kbps  = ! empty( $info['has_audio'] )
+			? max( 32, (int) preg_replace( '/[^0-9]/', '', (string) ( $settings['audio_bitrate'] ?? '128k' ) ) )
+			: 0;
+		$tag_cap_bps = $max_bitrate + ( $audio_kbps * 1000 ) + 32000;
 
 		if ( ! empty( $info['has_optimized_tag'] ) ) {
 			$dims_fit  = ( $width > 0 && $height > 0 && $width <= $max_w && $height <= $max_h );

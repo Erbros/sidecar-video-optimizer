@@ -535,25 +535,45 @@ test ! -e "$CASE_N_DIR/.sidecar-video-optimizer-status.json"
 test "$(wc -l < "$CASE_N_DIR/.svopt/queue" | tr -d ' ')" -eq 1
 rm -rf "$CASE_N_DIR"
 
-echo "Case O: Re-checking wp-optimized MP4 honors current resolution and bitrate limits..."
+echo "Case O: Re-checking wp-optimized MP4 honors exact resolution and bitrate limits..."
 CASE_O="$TEST_DIR/2026/12/recheck_720p.mp4"
 ffmpeg -nostdin -y -v error \
   -f lavfi -i "testsrc2=size=1280x720:rate=30:duration=2" \
-  -c:v libx264 -pix_fmt yuvj420p -color_range pc -b:v 1500k \
+  -c:v libx264 -pix_fmt yuvj420p -color_range pc -b:v 2200k \
   -an -f mp4 "$CASE_O"
 
-jq '. + {"max_width": 1920, "max_height": 1080, "max_bitrate": 6000000, "transcode_max_bitrate": 6000000, "prefer_vaapi": false, "crf": 23}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+jq '. + {"max_width": 1920, "max_height": 1080, "max_bitrate": 6000000, "transcode_max_bitrate": 6000000, "prefer_vaapi": false, "crf": 18}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
 mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
 "$WATCH_SCRIPT" --process-once "$CASE_O"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
 
 SIZE_O_720="$(file_size_bytes "$CASE_O")"
+VBR_O_720="$(ffprobe -v quiet -print_format json -show_streams "$CASE_O" | jq -r '[.streams[] | select(.codec_type=="video")][0].bit_rate | tonumber | floor')"
+test "$VBR_O_720" -gt 1000000
+
 "$WATCH_SCRIPT" --process-once --force-sync "$CASE_O"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
 test "$(file_size_bytes "$CASE_O")" = "$SIZE_O_720"
 
+# If transcode_max_bitrate is lower than the clip's bitrate, but max_bitrate (Fast-Path) is still above it,
+# force re-check must still fast-path (same rule for existing and newly uploaded videos)
+jq '. + {"max_bitrate": 6000000, "transcode_max_bitrate": 2000000, "crf": 26}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+"$WATCH_SCRIPT" --process-once --force-sync "$CASE_O"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
+test "$(file_size_bytes "$CASE_O")" = "$SIZE_O_720"
+
+# Lower max_bitrate (Fast-Path) slightly below the clip's exact video bitrate (5% below, inside the old +8% slack):
+# force re-check must now re-transcode using transcode_max_bitrate
+TIGHT_FP_O=$(( VBR_O_720 * 95 / 100 ))
+jq --argjson fp "$TIGHT_FP_O" '. + {"max_bitrate": $fp, "transcode_max_bitrate": 2000000, "crf": 26}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+"$WATCH_SCRIPT" --process-once --force-sync "$CASE_O"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+test "$(file_size_bytes "$CASE_O")" -lt "$SIZE_O_720"
+
 # Lower max_width/max_height to 640x360 and force re-check: must re-transcode instead of blindly fast-pathing
-jq '. + {"max_width": 640, "max_height": 360}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+jq '. + {"max_width": 640, "max_height": 360, "max_bitrate": 6000000, "transcode_max_bitrate": 6000000, "crf": 23}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
 mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
 "$WATCH_SCRIPT" --process-once --force-sync "$CASE_O"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
