@@ -29,7 +29,7 @@ WordPress and the Docker container run on the same host and share the `wp-conten
 **Quick start:**
 1. Install and activate the plugin in WordPress, open **Settings → Sidecar Video Optimizer** (defaults to **Local Sidecar**), and copy the **WordPress URL (`WP_URL`)** and one-time **Shared Secret (`WP_SECRET`)**.
 2. Copy [docker-compose.example.yml](docker-compose.example.yml) to `docker-compose.yml`, put `WP_SECRET` in `.env`, and adjust `PUID`/`PGID` (default `33:33` for `www-data`). Remove the `devices` block if your host has no Intel/AMD GPU.
-3. If using an internal Docker HTTP URL such as `http://wordpress`, enable **Allow HTTP for Worker Connections** in WordPress plugin settings and set `ALLOW_INSECURE_HTTP: "true"` in Docker.
+3. If using an internal Docker HTTP URL such as `http://wordpress`, set `ALLOW_INSECURE_HTTP: "true"` in Docker.
 4. Start the stack with `docker compose up -d`. The status banner in WordPress will switch to **Online** within a few seconds.
 
 ---

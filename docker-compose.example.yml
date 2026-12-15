@@ -50,8 +50,7 @@ services:
     environment:
       # Copy WP_SECRET from WordPress Admin -> Settings -> Sidecar Video Optimizer.
       # Operating Mode (Local vs Remote) is configured in WordPress Settings.
-      # When using an internal Docker HTTP URL like http://wordpress, also enable
-      # "Allow HTTP for Worker Connections" in WordPress plugin settings.
+      # ALLOW_INSECURE_HTTP: "true" is required whenever WP_URL uses plain http://.
       WP_URL: http://wordpress
       WP_SECRET: ${WP_SECRET}
       ALLOW_INSECURE_HTTP: "true"

@@ -197,16 +197,6 @@ class SVOPT_Remote_API {
 	 * @return bool|WP_Error
 	 */
 	public function verify_worker_request( WP_REST_Request $request ) {
-		$settings = svopt_get_settings();
-
-		if ( empty( $settings['allow_insecure_http'] ) && ! is_ssl() ) {
-			return new WP_Error(
-				'svopt_https_required',
-				__( 'HTTPS is required for worker requests. Enable "Allow HTTP" in Sidecar Video Optimizer settings for local Docker or LAN connections.', 'sidecar-video-optimizer' ),
-				array( 'status' => 403 )
-			);
-		}
-
 		$secret = self::get_secret();
 		if ( '' === $secret ) {
 			return new WP_Error(

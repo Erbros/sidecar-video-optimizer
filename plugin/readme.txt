@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.0
+Stable tag: 3.1.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -71,6 +71,10 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 
 == Changelog ==
 
+= 3.1.1 =
+* Removed the redundant **Allow HTTP for Worker Connections** setting from WordPress Settings so plain-HTTP opt-in lives solely in the Docker container (`ALLOW_INSECURE_HTTP: "true"`, off by default) and is clearly shown in the generated Docker Compose snippet.
+* Simplified dashboard status, deployment mode, and connection copy to remove unnecessary internal REST/queue jargon.
+
 = 3.1.0 =
 * Added bidirectional plugin/worker version compatibility checks (`SVOPT_MIN_WORKER_VERSION` in WordPress and `MIN_PLUGIN_VERSION` in the Docker worker) exchanged on every heartbeat, with live version mismatch banners on Settings and Plugins screens, rate-limited warnings in Docker logs, HTTP 426 claim protection when mismatched, and connected worker version display in the dashboard and `wp svopt status`.
 
@@ -123,6 +127,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.1.1 =
+Simplifies worker HTTP configuration (now controlled solely via Docker's ALLOW_INSECURE_HTTP env) and streamlines dashboard status and settings copy.
 
 = 3.1.0 =
 Adds two-way plugin and Docker worker version compatibility checks with clear warnings in both WordPress Admin and container logs whenever either side is too old.

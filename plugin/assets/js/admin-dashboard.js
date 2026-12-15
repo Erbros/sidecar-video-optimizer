@@ -420,20 +420,20 @@
 			headline = __( 'Worker Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
 		} else if ( state === 'idle' ) {
 			headline = isRemote
-				? __( 'Remote Worker Online — Polling WordPress queue', 'sidecar-video-optimizer' )
-				: __( 'Local Sidecar Online — Polling WordPress queue', 'sidecar-video-optimizer' );
+				? __( 'Remote Worker Online', 'sidecar-video-optimizer' )
+				: __( 'Local Sidecar Online', 'sidecar-video-optimizer' );
 		} else {
 			headline = isRemote
-				? __( 'Remote Worker Offline — Not responding', 'sidecar-video-optimizer' )
-				: __( 'Local Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
+				? __( 'Remote Worker Offline', 'sidecar-video-optimizer' )
+				: __( 'Local Sidecar Offline', 'sidecar-video-optimizer' );
 		}
 		setText( 'svopt-status-headline', headline );
 
 		var subline;
 		if ( state !== 'offline' ) {
 			subline = isRemote
-				? __( 'Connected over REST · Pull/push transfer over HTTPS', 'sidecar-video-optimizer' )
-				: __( 'Connected over REST · Direct /uploads access (zero HTTP file transfer)', 'sidecar-video-optimizer' );
+				? __( 'Connected · Optimizing videos remotely', 'sidecar-video-optimizer' )
+				: __( 'Connected · Optimizing videos locally', 'sidecar-video-optimizer' );
 		} else if ( typeof sidecar.heartbeat_age === 'number' ) {
 			subline = isRemote
 				? sprintf(

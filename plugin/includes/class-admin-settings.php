@@ -153,7 +153,7 @@ class SVOPT_Admin_Settings {
 			'svopt_mode_section',
 			__( 'Deployment Mode', 'sidecar-video-optimizer' ),
 			function () {
-				echo '<p>' . esc_html__( 'Choose whether the Docker worker accesses your /uploads volume directly on the same host (Local Mode) or downloads and uploads videos over HTTPS from a separate server/NAS (Remote Mode). Both modes share the same authenticated WordPress REST API and job queue.', 'sidecar-video-optimizer' ) . '</p>';
+				echo '<p>' . esc_html__( 'Choose whether Docker runs on the same server as WordPress or on a separate machine.', 'sidecar-video-optimizer' ) . '</p>';
 			},
 			'sidecar-video-optimizer'
 		);
@@ -166,18 +166,11 @@ class SVOPT_Admin_Settings {
 			'svopt_mode_section'
 		);
 
-		$this->add_checkbox_field(
-			'allow_insecure_http',
-			__( 'Allow HTTP for Worker Connections (Local Docker / LAN Only)', 'sidecar-video-optimizer' ),
-			'svopt_mode_section',
-			__( 'Worker REST requests require HTTPS by default. Enable this when WordPress and the Docker worker communicate over an internal Docker network (e.g., http://wordpress), private LAN, or WireGuard/VPN tunnel without TLS.', 'sidecar-video-optimizer' )
-		);
-
 		add_settings_section(
 			'svopt_transcode_section',
-			__( 'Transcoding & Sidecar Settings', 'sidecar-video-optimizer' ),
+			__( 'Video Optimization Settings', 'sidecar-video-optimizer' ),
 			function () {
-				echo '<p>' . esc_html__( 'These settings are delivered automatically to the Docker worker over the authenticated REST API in both Local and Remote modes.', 'sidecar-video-optimizer' ) . '</p>';
+				echo '<p>' . esc_html__( 'Changes here are picked up automatically by the Docker container — no container restart needed.', 'sidecar-video-optimizer' ) . '</p>';
 			},
 			'sidecar-video-optimizer'
 		);
@@ -575,7 +568,6 @@ class SVOPT_Admin_Settings {
 
 		return array(
 			'mode'                          => $mode,
-			'allow_insecure_http'           => ! empty( $input['allow_insecure_http'] ),
 			'enabled'                       => ! empty( $input['enabled'] ),
 			'max_width'                     => $this->clamp_int( $input['max_width'] ?? $defaults['max_width'], 320, 3840 ),
 			'max_height'                    => $this->clamp_int( $input['max_height'] ?? $defaults['max_height'], 240, 2160 ),
@@ -903,18 +895,18 @@ class SVOPT_Admin_Settings {
 			$banner_headline = __( 'Worker Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
 		} elseif ( 'idle' === $state ) {
 			$banner_headline = $is_remote
-				? __( 'Remote Worker Online — Polling WordPress queue', 'sidecar-video-optimizer' )
-				: __( 'Local Sidecar Online — Polling WordPress queue', 'sidecar-video-optimizer' );
+				? __( 'Remote Worker Online', 'sidecar-video-optimizer' )
+				: __( 'Local Sidecar Online', 'sidecar-video-optimizer' );
 		} else {
 			$banner_headline = $is_remote
-				? __( 'Remote Worker Offline — Not responding', 'sidecar-video-optimizer' )
-				: __( 'Local Sidecar Offline — Not responding', 'sidecar-video-optimizer' );
+				? __( 'Remote Worker Offline', 'sidecar-video-optimizer' )
+				: __( 'Local Sidecar Offline', 'sidecar-video-optimizer' );
 		}
 
 		if ( 'offline' !== $state ) {
 			$banner_subline = $is_remote
-				? __( 'Connected over REST · Pull/push transfer over HTTPS', 'sidecar-video-optimizer' )
-				: __( 'Connected over REST · Direct /uploads access (zero HTTP file transfer)', 'sidecar-video-optimizer' );
+				? __( 'Connected · Optimizing videos remotely', 'sidecar-video-optimizer' )
+				: __( 'Connected · Optimizing videos locally', 'sidecar-video-optimizer' );
 		} elseif ( null !== $heartbeat_age ) {
 			$banner_subline = $is_remote
 				? sprintf(
@@ -1034,12 +1026,12 @@ class SVOPT_Admin_Settings {
 			</div>
 
 			<div class="card svopt-status-card">
-				<h2 class="title"><?php esc_html_e( 'Sidecar & Sync Details', 'sidecar-video-optimizer' ); ?></h2>
+				<h2 class="title"><?php esc_html_e( 'Worker Status', 'sidecar-video-optimizer' ); ?></h2>
 				<table class="widefat striped svopt-status-table">
 					<tbody>
 						<tr>
 							<td><strong><?php esc_html_e( 'Deployment Mode', 'sidecar-video-optimizer' ); ?></strong></td>
-							<td><?php echo $is_remote ? esc_html__( 'Remote Worker (REST Queue + HTTPS Transfer)', 'sidecar-video-optimizer' ) : esc_html__( 'Local Sidecar (REST Queue + Direct /uploads)', 'sidecar-video-optimizer' ); ?></td>
+							<td><?php echo $is_remote ? esc_html__( 'Remote Worker', 'sidecar-video-optimizer' ) : esc_html__( 'Local Sidecar', 'sidecar-video-optimizer' ); ?></td>
 						</tr>
 						<tr>
 							<td><strong><?php esc_html_e( 'Worker Container', 'sidecar-video-optimizer' ); ?></strong></td>
@@ -1070,7 +1062,7 @@ class SVOPT_Admin_Settings {
 							<td id="svopt-row-uploads"><code><?php echo esc_html( $paths['basedir'] ); ?></code> (<?php echo wp_is_writable( $paths['basedir'] ) ? esc_html__( 'Writable', 'sidecar-video-optimizer' ) : esc_html__( 'Not Writable', 'sidecar-video-optimizer' ); ?>)</td>
 						</tr>
 						<tr>
-							<td><strong><?php esc_html_e( 'Pending Worker Jobs', 'sidecar-video-optimizer' ); ?></strong></td>
+							<td><strong><?php esc_html_e( 'Queued Videos', 'sidecar-video-optimizer' ); ?></strong></td>
 							<td id="svopt-row-sync-queue"><?php echo esc_html( (string) (int) $stats['sync_queue_count'] ); ?></td>
 						</tr>
 						<tr>
@@ -1115,7 +1107,7 @@ class SVOPT_Admin_Settings {
 				</div>
 			</div>
 
-			<?php $this->render_worker_connection_card( $mode, $flashed_secret, $has_secret, ! empty( $settings['allow_insecure_http'] ) ); ?>
+			<?php $this->render_worker_connection_card( $mode, $flashed_secret, $has_secret ); ?>
 
 			<?php $total_videos = isset( $stats['total_videos'] ) ? (int) $stats['total_videos'] : 0; ?>
 			<div class="card svopt-recent-card">
@@ -1435,9 +1427,9 @@ class SVOPT_Admin_Settings {
 			<label class="svopt-mode-option">
 				<input type="radio" name="<?php echo esc_attr( $name ); ?>" value="local" <?php checked( $current, 'local' ); ?> />
 				<span class="svopt-mode-copy">
-					<strong><?php esc_html_e( 'Local Sidecar (Shared /uploads volume — Recommended when possible)', 'sidecar-video-optimizer' ); ?></strong>
+					<strong><?php esc_html_e( 'Local Sidecar (Same server — Recommended when possible)', 'sidecar-video-optimizer' ); ?></strong>
 					<span class="description svopt-mode-desc">
-						<?php esc_html_e( 'WordPress and Docker run on the same host and share /uploads. The worker coordinates jobs over the authenticated REST API and reads/writes video files directly on disk — zero HTTP video transfer, zero state files in uploads, fastest turnaround, and zero hosting bandwidth consumption.', 'sidecar-video-optimizer' ); ?>
+						<?php esc_html_e( 'WordPress and Docker run on the same server and share the uploads folder. Videos are processed directly on disk — fastest turnaround and zero extra bandwidth.', 'sidecar-video-optimizer' ); ?>
 					</span>
 				</span>
 			</label>
@@ -1445,9 +1437,9 @@ class SVOPT_Admin_Settings {
 			<label class="svopt-mode-option">
 				<input type="radio" name="<?php echo esc_attr( $name ); ?>" value="remote" <?php checked( $current, 'remote' ); ?> />
 				<span class="svopt-mode-copy">
-					<strong><?php esc_html_e( 'Remote Worker (Pull-based HTTPS across networks)', 'sidecar-video-optimizer' ); ?></strong>
+					<strong><?php esc_html_e( 'Remote Worker (Separate server or shared hosting)', 'sidecar-video-optimizer' ); ?></strong>
 					<span class="description svopt-mode-desc">
-						<?php esc_html_e( 'Run the Docker worker on a separate server or home GPU/NAS while WordPress lives on a VPS or shared host—zero open ports required on the worker. Network usage: each new video is downloaded once by the worker and the optimized MP4 is uploaded back in 5 MB chunks (already-optimal fast-path videos skip video re-upload).', 'sidecar-video-optimizer' ); ?>
+						<?php esc_html_e( 'Run Docker on another server, VPS, or NAS with no open ports required. Each new video is downloaded once by the worker and the optimized MP4 is uploaded back in small chunks (already-optimal videos skip re-upload).', 'sidecar-video-optimizer' ); ?>
 					</span>
 				</span>
 			</label>
@@ -1460,14 +1452,14 @@ class SVOPT_Admin_Settings {
 	 *
 	 * The shared secret value is rendered only once immediately after initial generation or regeneration.
 	 *
-	 * @param string $mode                Active operating mode ('local' or 'remote').
-	 * @param string $flashed_secret      Newly generated secret to display once (or empty when already persisted).
-	 * @param bool   $has_secret          Whether a secret is currently configured.
-	 * @param bool   $allow_insecure_http Whether HTTP is allowed.
+	 * @param string $mode           Active operating mode ('local' or 'remote').
+	 * @param string $flashed_secret Newly generated secret to display once (or empty when already persisted).
+	 * @param bool   $has_secret     Whether a secret is currently configured.
 	 */
-	private function render_worker_connection_card( $mode, $flashed_secret, $has_secret, $allow_insecure_http ) {
-		$is_remote = ( 'remote' === $mode );
-		$site_url  = untrailingslashit( home_url() );
+	private function render_worker_connection_card( $mode, $flashed_secret, $has_secret ) {
+		$is_remote    = ( 'remote' === $mode );
+		$site_url     = untrailingslashit( home_url() );
+		$is_http_site = ( 0 === stripos( $site_url, 'http://' ) );
 
 		$compose = "services:\n"
 			. "  sidecar-video-optimizer:\n"
@@ -1485,8 +1477,12 @@ class SVOPT_Admin_Settings {
 			. '      WP_URL: ' . $site_url . ( $is_remote ? '' : ' # Or internal Docker URL like http://wordpress' ) . "\n"
 			. "      WP_SECRET: \${WP_SECRET}\n";
 
-		if ( $allow_insecure_http ) {
+		if ( $is_http_site ) {
 			$compose .= "      ALLOW_INSECURE_HTTP: \"true\"\n";
+		} elseif ( ! $is_remote ) {
+			$compose .= "      # ALLOW_INSECURE_HTTP: \"true\" # Required if WP_URL uses http://\n";
+		} else {
+			$compose .= "      # ALLOW_INSECURE_HTTP: \"true\" # Only if WP_URL uses http:// on a private LAN/VPN\n";
 		}
 
 		if ( $is_remote ) {
@@ -1499,8 +1495,8 @@ class SVOPT_Admin_Settings {
 			? __( 'Remote Worker Connection', 'sidecar-video-optimizer' )
 			: __( 'Local Sidecar Connection', 'sidecar-video-optimizer' );
 		$card_desc  = $is_remote
-			? __( 'Connect your remote Docker worker using the URL and shared 256-bit HMAC secret below. Store the secret in a .env file or secrets manager rather than committing it to Git.', 'sidecar-video-optimizer' )
-			: __( 'Connect your local Docker sidecar using the URL and shared 256-bit HMAC secret below while mounting your WordPress uploads directory at /uploads. Zero video bytes are transferred over HTTP. If connecting over an internal Docker HTTP URL such as http://wordpress, enable "Allow HTTP for Worker Connections" in Deployment Mode below.', 'sidecar-video-optimizer' );
+			? __( 'Connect your remote Docker container using the URL and secret below. Store WP_SECRET in a .env file or secrets manager rather than committing it to Git.', 'sidecar-video-optimizer' )
+			: __( 'Connect your Docker container using the URL and secret below, with your WordPress uploads folder mounted at /uploads. If using an internal Docker HTTP URL like http://wordpress, set ALLOW_INSECURE_HTTP: "true" in Docker.', 'sidecar-video-optimizer' );
 		?>
 		<div class="card svopt-remote-card">
 			<h2 class="title"><?php echo esc_html( $card_title ); ?></h2>
