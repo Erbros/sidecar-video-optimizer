@@ -581,4 +581,64 @@ PROBE_O="$(ffprobe -v quiet -print_format json -show_streams "$CASE_O")"
 test "$(printf '%s' "$PROBE_O" | jq -r '[.streams[] | select(.codec_type=="video")][0].width')" = "640"
 test "$(printf '%s' "$PROBE_O" | jq -r '[.streams[] | select(.codec_type=="video")][0].height')" = "360"
 
+echo "Case P: Unsupported/undecodable audio streams (e.g. iPhone Spatial Audio apac) are skipped cleanly..."
+jq '. + {"max_width": 1920, "max_height": 1080, "max_bitrate": 6000000, "transcode_max_bitrate": 6000000, "prefer_vaapi": false, "crf": 23}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+
+# P1: Stream #0:1 is undecodable apac, Stream #0:2 is valid AAC -> must skip #0:1 and preserve #0:2 AAC
+CASE_P1="$TEST_DIR/2026/12/iphone_apac_plus_aac.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+  -f lavfi -i "sine=frequency=880:sample_rate=48000:duration=2" \
+  -map 0:v:0 -map 1:a:0 -map 2:a:0 \
+  -c:v libx264 -pix_fmt yuvj420p -color_range pc -c:a aac -ac 2 -ar 48000 \
+  -f mp4 "$CASE_P1"
+python3 -c '
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+idx = data.find(b"mp4a")
+assert idx > 0
+data[idx:idx+4] = b"apac"
+esds = data.find(b"esds", idx, idx + 200)
+assert esds > 0
+data[esds:esds+4] = b"apca"
+open(p, "wb").write(data)
+' "$CASE_P1"
+
+"$WATCH_SCRIPT" --process-once "$CASE_P1"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+PROBE_P1="$(ffprobe -v quiet -print_format json -show_streams "$CASE_P1")"
+test "$(printf '%s' "$PROBE_P1" | jq -r '[.streams[] | select(.codec_type=="video")][0].codec_name')" = "h264"
+test "$(printf '%s' "$PROBE_P1" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "1"
+test "$(printf '%s' "$PROBE_P1" | jq -r '[.streams[] | select(.codec_type=="audio")][0].codec_name')" = "aac"
+
+# P2: Only an undecodable apac audio track exists -> must transcode video without audio (-an) instead of failing
+CASE_P2="$TEST_DIR/2026/12/iphone_apac_only.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+  -map 0:v:0 -map 1:a:0 \
+  -c:v libx264 -pix_fmt yuvj420p -color_range pc -c:a aac -ac 2 -ar 48000 \
+  -f mp4 "$CASE_P2"
+python3 -c '
+import sys
+p = sys.argv[1]
+data = bytearray(open(p, "rb").read())
+idx = data.find(b"mp4a")
+assert idx > 0
+data[idx:idx+4] = b"apac"
+esds = data.find(b"esds", idx, idx + 200)
+assert esds > 0
+data[esds:esds+4] = b"apca"
+open(p, "wb").write(data)
+' "$CASE_P2"
+
+"$WATCH_SCRIPT" --process-once "$CASE_P2"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+PROBE_P2="$(ffprobe -v quiet -print_format json -show_streams "$CASE_P2")"
+test "$(printf '%s' "$PROBE_P2" | jq -r '[.streams[] | select(.codec_type=="video")][0].codec_name')" = "h264"
+test "$(printf '%s' "$PROBE_P2" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "0"
+
 echo "CI_SMOKE_TEST_PASSED"

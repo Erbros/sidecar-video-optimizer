@@ -655,6 +655,41 @@ wait_for_settle() {
     return 0
 }
 
+DECODABLE_AUDIO_CODECS=""
+DECODABLE_VIDEO_CODECS=""
+
+load_ffmpeg_decoders() {
+    if [ -n "$DECODABLE_AUDIO_CODECS" ] && [ -n "$DECODABLE_VIDEO_CODECS" ]; then
+        return 0
+    fi
+    local codecs_out
+    codecs_out="$(ffmpeg -hide_banner -codecs 2>/dev/null || true)"
+    DECODABLE_AUDIO_CODECS="$(printf '%s\n' "$codecs_out" | awk '$1 ~ /^D.A/ { print tolower($2) }')"
+    DECODABLE_VIDEO_CODECS="$(printf '%s\n' "$codecs_out" | awk '$1 ~ /^D.V/ { print tolower($2) }')"
+}
+
+ffmpeg_can_decode_audio() {
+    local codec
+    codec="$(to_lower "$1")"
+    [ -n "$codec" ] && [ "$codec" != "none" ] && [ "$codec" != "unknown" ] || return 1
+    load_ffmpeg_decoders
+    if [ -z "$DECODABLE_AUDIO_CODECS" ]; then
+        return 0
+    fi
+    printf '%s\n' "$DECODABLE_AUDIO_CODECS" | grep -Fx -- "$codec" >/dev/null 2>&1
+}
+
+ffmpeg_can_decode_video() {
+    local codec
+    codec="$(to_lower "$1")"
+    [ -n "$codec" ] && [ "$codec" != "none" ] && [ "$codec" != "unknown" ] || return 1
+    load_ffmpeg_decoders
+    if [ -z "$DECODABLE_VIDEO_CODECS" ]; then
+        return 0
+    fi
+    printf '%s\n' "$DECODABLE_VIDEO_CODECS" | grep -Fx -- "$codec" >/dev/null 2>&1
+}
+
 has_wp_optimized_tag() {
     local json_data="$1"
     local comment
@@ -820,14 +855,14 @@ extract_poster() {
 
     log_msg "DEBUG" "Extracting poster at ${seek_sec}s -> $poster_path"
     if ! run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe -ss "$seek_sec" -i "$video_file" \
-        -vf "thumbnail=30" -frames:v 1 -q:v 3 -f image2 -vcodec mjpeg "$tmp_poster"; then
+        -an -sn -dn -vf "thumbnail=30" -frames:v 1 -q:v 3 -f image2 -vcodec mjpeg "$tmp_poster"; then
         rm -f -- "$tmp_poster"
     fi
 
     # Fallback for ultra-short clips
     if [ ! -s "$tmp_poster" ]; then
         if ! run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe -ss 0 -i "$video_file" \
-            -frames:v 1 -q:v 3 -f image2 -vcodec mjpeg "$tmp_poster"; then
+            -an -sn -dn -frames:v 1 -q:v 3 -f image2 -vcodec mjpeg "$tmp_poster"; then
             rm -f -- "$tmp_poster"
             return 1
         fi
@@ -944,11 +979,19 @@ process_video() {
         return 1
     fi
 
-    # Extract first non-attached-pic video stream
-    local v_stream
-    v_stream="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
+    # Extract first decodable non-attached-pic video stream
+    local v_stream="" v_index="0" v_cand v_cand_codec
+    while IFS= read -r v_cand; do
+        [ -n "$v_cand" ] || continue
+        v_cand_codec="$(to_lower "$(printf '%s' "$v_cand" | jq -r '.codec_name // ""')")"
+        if ffmpeg_can_decode_video "$v_cand_codec"; then
+            v_stream="$v_cand"
+            v_index="$(printf '%s' "$v_cand" | jq -r '.index // 0')"
+            break
+        fi
+    done < <(printf '%s' "$probe_json" | jq -c '(.streams // [])[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))')
     if [ -z "$v_stream" ]; then
-        log_msg "WARN" "No video stream found in $filepath"
+        log_msg "WARN" "No decodable video stream found in $filepath"
         return 0
     fi
 
@@ -975,20 +1018,39 @@ process_video() {
     raw_rotation="$(printf '%s' "$v_stream" | jq -r '(.tags.rotate // ([.side_data_list[]? | select(.rotation != null) | .rotation][0]) // 0)')"
     rotation="$(normalize_rotation "$raw_rotation")"
 
-    # First audio stream
-    local a_stream has_audio a_codec a_channels a_sample_rate a_bit_rate
-    a_stream="$(printf '%s' "$probe_json" | jq -c '[(.streams // [])[] | select(.codec_type=="audio")][0] // empty')"
-    has_audio="false"
-    a_codec=""
-    a_channels="0"
-    a_sample_rate="0"
-    a_bit_rate="0"
+    # Select first decodable audio stream (skips unsupported tracks such as iPhone Spatial Audio apac)
+    local a_stream="" a_index="" has_audio="false" a_codec="" a_channels="0" a_sample_rate="0" a_bit_rate="0"
+    local skipped_audio_count=0 skipped_audio_list="" a_cand a_cand_idx a_cand_codec a_cand_tag a_cand_label
+    while IFS= read -r a_cand; do
+        [ -n "$a_cand" ] || continue
+        a_cand_idx="$(printf '%s' "$a_cand" | jq -r '.index // ""')"
+        a_cand_codec="$(to_lower "$(printf '%s' "$a_cand" | jq -r '.codec_name // ""')")"
+        a_cand_tag="$(printf '%s' "$a_cand" | jq -r '.codec_tag_string // ""')"
+        if [ -z "$a_stream" ] && [ -n "$a_cand_idx" ] && ffmpeg_can_decode_audio "$a_cand_codec"; then
+            a_stream="$a_cand"
+            a_index="$a_cand_idx"
+        elif ! ffmpeg_can_decode_audio "$a_cand_codec"; then
+            skipped_audio_count=$((skipped_audio_count + 1))
+            a_cand_label="#0:${a_cand_idx}[${a_cand_codec:-none}/${a_cand_tag:-unknown}]"
+            if [ -n "$skipped_audio_list" ]; then
+                skipped_audio_list="${skipped_audio_list}, ${a_cand_label}"
+            else
+                skipped_audio_list="$a_cand_label"
+            fi
+        fi
+    done < <(printf '%s' "$probe_json" | jq -c '(.streams // [])[] | select(.codec_type=="audio")')
+
     if [ -n "$a_stream" ]; then
         has_audio="true"
         a_codec="$(to_lower "$(printf '%s' "$a_stream" | jq -r '.codec_name // ""')")"
         a_channels="$(printf '%s' "$a_stream" | jq -r '(.channels // 0) | tonumber? // 0')"
         a_sample_rate="$(printf '%s' "$a_stream" | jq -r '(.sample_rate // "0") | tonumber? // 0')"
         a_bit_rate="$(printf '%s' "$a_stream" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor')"
+        if [ "$skipped_audio_count" -gt 0 ]; then
+            log_msg "INFO" "Skipped unsupported audio stream(s) (${skipped_audio_list}) in $rel_path; using decodable audio stream #0:${a_index} (codec=${a_codec})"
+        fi
+    elif [ "$skipped_audio_count" -gt 0 ]; then
+        log_msg "WARN" "No decodable audio stream found in $rel_path (skipped unsupported audio stream(s): ${skipped_audio_list}); transcoding video without audio"
     fi
 
     local dir base ext base_no_ext
@@ -1146,6 +1208,9 @@ process_video() {
         *mp4*) ;;
         *) format_compatible="false" ;;
     esac
+    if [ "$skipped_audio_count" -gt 0 ]; then
+        format_compatible="false"
+    fi
     if [ "$has_audio" = "true" ]; then
         if [ "$a_codec" != "aac" ] || [ "$a_channels" -ne 2 ] 2>/dev/null || [ "$a_sample_rate" -ne 48000 ] 2>/dev/null; then
             format_compatible="false"
@@ -1188,7 +1253,7 @@ process_video() {
     rm -f -- "$tmp_out"
 
     local -a common_out_args=(
-        "-map" "0:v:0"
+        "-map" "0:${v_index}"
         "-dn" "-sn"
         "-map_metadata" "-1"
         "-metadata" "comment=wp-optimized"
@@ -1213,7 +1278,7 @@ process_video() {
 
     local -a audio_args=()
     if [ "$has_audio" = "true" ]; then
-        audio_args+=("-map" "0:a:0" "-c:a" "aac" "-ac" "2" "-ar" "48000" "-b:a" "$CFG_AUDIO_BITRATE")
+        audio_args+=("-map" "0:${a_index}" "-c:a" "aac" "-ac" "2" "-ar" "48000" "-b:a" "$CFG_AUDIO_BITRATE")
     else
         audio_args+=("-an")
     fi
@@ -1482,7 +1547,7 @@ process_video() {
         rm -f -- "$tmp_remux"
         if run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe \
             -i "$filepath" \
-            -map 0:v:0 -c:v copy \
+            -map "0:${v_index}" -c:v copy \
             "${audio_args[@]}" \
             -dn -sn -map_metadata -1 -metadata comment=wp-optimized -movflags +faststart \
             -f mp4 "$tmp_remux" && [ -s "$tmp_remux" ]; then
