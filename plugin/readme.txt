@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.1
+Stable tag: 3.1.2
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -18,10 +18,10 @@ Automatically optimize uploaded WordPress videos to H.264 MP4 and generate poste
 
 WordPress and PHP cannot transcode video on their own. **To optimize videos, this plugin must be paired with our free, open-source Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).**
 
-You can run the Docker container in either of two ways:
+You can run the sidecar container in either of two modes:
 
-1. **Local Sidecar (Same Server):** Run the container alongside WordPress sharing the `wp-content/uploads` folder. The container coordinates jobs over the authenticated WordPress REST API and reads/writes videos directly on disk with zero HTTP video transfer and zero state files in uploads.
-2. **Remote Worker (Separate Server / Shared Hosting):** Run the Docker container on a separate VPS, home server, or NAS while WordPress lives anywhere else. The container connects outward to your WordPress site over HTTPS—no open ports needed on your Docker host.
+1. **Local (Same Server):** Run the sidecar container alongside WordPress sharing the `wp-content/uploads` folder. Videos are processed directly on disk with zero HTTP file transfer and zero state files in uploads.
+2. **Remote (Separate Server / Shared Hosting):** Run the sidecar container on a separate VPS, home server, or NAS while WordPress lives anywhere else. The container connects outward to your WordPress site over HTTPS—no open ports needed on your Docker host.
 
 If the container is offline, WordPress uploads still work normally and videos wait safely in the queue until the container reconnects.
 
@@ -29,7 +29,7 @@ If the container is offline, WordPress uploads still work normally and videos wa
 
 * **Plays Everywhere:** Converts videos to universally supported H.264 MP4 (`yuv420p`, BT.709 color, `+faststart`) with 48 kHz stereo AAC audio and fixes mobile rotation quirks.
 * **Smaller Files, Never Bigger:** Caps resolution (default 1080p) and bitrate (default 6 Mbps), skips already-optimal videos (`fast_path`), and never replaces an original file with a larger transcode.
-* **Works Across Networks (Remote Worker Mode):** Pulls jobs securely over HTTPS using HMAC-SHA256 authentication, uploads finished videos back in small chunks, and supports multiple WordPress sites from one worker.
+* **Works Across Networks (Remote Mode):** Connects securely over HTTPS using HMAC-SHA256 authentication, uploads finished videos back in small chunks, and supports multiple WordPress sites from one sidecar container.
 * **Fast Remote Pre-Check:** Checks MP4 headers in WordPress before transferring files, skipping full downloads/uploads for already-optimized videos.
 * **Hardware Acceleration + CPU Fallback:** Supports Intel Quick Sync (VAAPI), AMD Radeon (VAAPI), and NVIDIA NVENC on `amd64` with automatic `libx264` CPU fallback (`amd64` and `arm64`).
 * **Automatic Posters & Featured Images:** Extracts a `-poster.jpg` thumbnail at a configurable timestamp and can automatically set it as the post's Featured Image.
@@ -48,12 +48,12 @@ The companion Docker container source code and setup templates are available at 
 = Step 2: Run the Required Companion Docker Container =
 Choose the mode matching your hosting setup:
 
-* **Local Sidecar (WordPress + Docker on the same server):**
+* **Local (WordPress + Docker on the same server):**
   Copy the `WP_URL`, one-time `WP_SECRET`, and Compose snippet from **Settings → Sidecar Video Optimizer**, and deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
-* **Remote Worker (WordPress and Docker on different servers / shared hosting):**
-  Switch **Deployment Mode** to **Remote Worker** on the plugin settings page, then copy the generated `docker-compose` snippet (with your `WP_URL` and `WP_SECRET`) to your Docker host and start the container. The container automatically follows your WordPress Operating Mode setting.
+* **Remote (WordPress and Docker on different servers / shared hosting):**
+  Switch **Deployment Mode** to **Remote** on the plugin settings page, then copy the generated `docker-compose` snippet (with your `WP_URL` and `WP_SECRET`) to your Docker host and start the sidecar container. The container automatically follows your WordPress Operating Mode setting.
 
-Once running, the status banner on **Settings → Sidecar Video Optimizer** will change to **Online**.
+Once running, the status banner on **Settings → Sidecar Video Optimizer** will change to **Sidecar Online**.
 
 == Frequently Asked Questions ==
 
@@ -61,15 +61,18 @@ Once running, the status banner on **Settings → Sidecar Video Optimizer** will
 **Yes.** The WordPress plugin manages uploads, settings, posters, and metadata, while all actual video conversion and frame extraction happen inside the companion Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).
 
 = Can I use this if my WordPress site is on shared hosting? =
-**Yes.** Choose **Remote Worker** mode in settings and run the Docker container on any Linux machine, VPS, NAS, or home server with Docker. The container pulls jobs outward over HTTPS, so you do not need Docker on your web host or open inbound ports on your worker.
+**Yes.** Choose **Remote** mode in settings and run the sidecar container on any Linux machine, VPS, NAS, or home server with Docker. The container pulls jobs outward over HTTPS, so you do not need Docker on your web host or open inbound ports on your Docker host.
 
 = Does this plugin send videos to an external cloud service? =
-No. All video processing happens exclusively on hardware you control—either on the same host (Local Sidecar) or on your own remote Docker server (Remote Worker).
+No. All video processing happens exclusively on hardware you control—either on the same host (Local mode) or on your own separate Docker server (Remote mode).
 
 = What happens if the Docker container is stopped or offline? =
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 3.1.2 =
+* Standardized user-facing terminology across WordPress Settings, status banners, compatibility notices, container warnings, and documentation on **Sidecar** / **Sidecar container** with **Local** and **Remote** modes (no changes to existing REST endpoints or container environment variables).
 
 = 3.1.1 =
 * Removed the redundant **Allow HTTP for Worker Connections** setting from WordPress Settings so plain-HTTP opt-in lives solely in the Docker container (`ALLOW_INSECURE_HTTP: "true"`, off by default) and is clearly shown in the generated Docker Compose snippet.
@@ -127,6 +130,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.1.2 =
+Standardizes terminology across WordPress Settings, notices, logs, and documentation on "Sidecar" / "Sidecar container" with "Local" and "Remote" modes.
 
 = 3.1.1 =
 Simplifies worker HTTP configuration (now controlled solely via Docker's ALLOW_INSECURE_HTTP env) and streamlines dashboard status and settings copy.

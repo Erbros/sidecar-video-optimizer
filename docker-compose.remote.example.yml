@@ -1,7 +1,7 @@
 services:
   sidecar-video-optimizer:
     # Multi-arch image (linux/amd64 + linux/arm64):
-    # Runs as a pull-based remote worker with ZERO open ports required on your NAS/server.
+    # Runs as a pull-based remote sidecar with ZERO open ports required on your NAS/server.
     image: ghcr.io/erbros/sidecar-video-optimizer:latest
     restart: unless-stopped
     security_opt:
@@ -19,11 +19,11 @@ services:
       CPU_CORES: "0,1"
       NICE_LEVEL: 19
 
-      # Single-site configuration (select Remote Worker in WP Settings -> Sidecar Video Optimizer):
+      # Single-site configuration (select Remote mode in WP Settings -> Sidecar Video Optimizer):
       WP_URL: https://example.com
       WP_SECRET: ${WP_SECRET}
 
-      # Optional: poll additional WordPress sites from this same GPU worker container:
+      # Optional: poll additional WordPress sites from this same sidecar container:
       # WP_SITE_1_URL: https://second-site.example
       # WP_SITE_1_SECRET: ${WP_SITE_1_SECRET}
       # WP_SITE_2_URL: https://third-site.example

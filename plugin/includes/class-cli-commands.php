@@ -44,7 +44,7 @@ class SVOPT_CLI_Commands {
 	}
 
 	/**
-	 * Show current sidecar/remote worker status and video library optimization stats.
+	 * Show current sidecar status and video library optimization stats.
 	 *
 	 * ## OPTIONS
 	 *
@@ -147,7 +147,7 @@ class SVOPT_CLI_Commands {
 	}
 
 	/**
-	 * Queue all unprocessed videos in the WordPress job queue for processing by the Docker worker.
+	 * Queue all unprocessed videos in the WordPress job queue for processing by the Docker sidecar.
 	 *
 	 * ## OPTIONS
 	 *
@@ -173,7 +173,7 @@ class SVOPT_CLI_Commands {
 		}
 
 		$queued = $this->job_queue->enqueue_unprocessed_videos();
-		WP_CLI::success( sprintf( 'Queued %d unprocessed video(s) for the Docker worker.', (int) $queued ) );
+		WP_CLI::success( sprintf( 'Queued %d unprocessed video(s) for the Docker sidecar.', (int) $queued ) );
 	}
 
 	/**

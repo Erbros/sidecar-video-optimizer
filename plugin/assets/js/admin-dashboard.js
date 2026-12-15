@@ -412,20 +412,16 @@
 			headline = sidecar.current_file
 				? sprintf(
 						/* translators: %s: relative file path */
-						__( 'Worker Processing — %s', 'sidecar-video-optimizer' ),
+						__( 'Sidecar Processing — %s', 'sidecar-video-optimizer' ),
 						sidecar.current_file
 				  )
-				: __( 'Worker Processing — Transcoding video…', 'sidecar-video-optimizer' );
+				: __( 'Sidecar Processing — Transcoding video…', 'sidecar-video-optimizer' );
 		} else if ( state === 'paused' ) {
-			headline = __( 'Worker Paused (Processing disabled in settings)', 'sidecar-video-optimizer' );
+			headline = __( 'Sidecar Paused (Optimization disabled in settings)', 'sidecar-video-optimizer' );
 		} else if ( state === 'idle' ) {
-			headline = isRemote
-				? __( 'Remote Worker Online', 'sidecar-video-optimizer' )
-				: __( 'Local Sidecar Online', 'sidecar-video-optimizer' );
+			headline = __( 'Sidecar Online', 'sidecar-video-optimizer' );
 		} else {
-			headline = isRemote
-				? __( 'Remote Worker Offline', 'sidecar-video-optimizer' )
-				: __( 'Local Sidecar Offline', 'sidecar-video-optimizer' );
+			headline = __( 'Sidecar Offline', 'sidecar-video-optimizer' );
 		}
 		setText( 'svopt-status-headline', headline );
 
@@ -437,19 +433,19 @@
 		} else if ( typeof sidecar.heartbeat_age === 'number' ) {
 			subline = isRemote
 				? sprintf(
-						/* translators: %s: elapsed time since remote worker was last seen */
-						__( 'Last seen %s ago — ensure the Docker container is running with WP_URL and WP_SECRET.', 'sidecar-video-optimizer' ),
+						/* translators: %s: elapsed time since sidecar container was last seen */
+						__( 'Last seen %s ago — ensure the sidecar container is running with WP_URL and WP_SECRET.', 'sidecar-video-optimizer' ),
 						formatElapsed( sidecar.heartbeat_age )
 				  )
 				: sprintf(
-						/* translators: %s: elapsed time since local sidecar was last seen */
-						__( 'Last seen %s ago — ensure the Docker container is running with WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
+						/* translators: %s: elapsed time since sidecar container was last seen */
+						__( 'Last seen %s ago — ensure the sidecar container is running with WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
 						formatElapsed( sidecar.heartbeat_age )
 				  );
 		} else {
 			subline = isRemote
 				? __(
-						'Start your Docker worker with WP_URL and WP_SECRET (see connection details below).',
+						'Start your Docker sidecar with WP_URL and WP_SECRET (see connection details below).',
 						'sidecar-video-optimizer'
 				  )
 				: __(
@@ -465,7 +461,7 @@
 			if ( sidecar.uploads_missing ) {
 				if ( uploadsP ) {
 					uploadsP.textContent = __(
-						'WordPress is set to Local Mode, but the connected Docker container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote Worker below.',
+						'WordPress is set to Local mode, but the connected sidecar container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote below.',
 						'sidecar-video-optimizer'
 					);
 				}

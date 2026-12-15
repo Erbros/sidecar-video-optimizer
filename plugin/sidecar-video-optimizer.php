@@ -3,7 +3,7 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           3.1.1
+ * Version:           3.1.2
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '3.1.1' );
+define( 'SVOPT_VERSION', '3.1.2' );
 define( 'SVOPT_MIN_WORKER_VERSION', '3.0.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
@@ -585,16 +585,16 @@ function svopt_evaluate_version_compatibility(
 			$result['mismatch']   = 'worker_too_old';
 			if ( '' !== $worker_ver ) {
 				$result['message'] = sprintf(
-					/* translators: 1: connected Docker worker version, 2: WordPress plugin version, 3: minimum required worker version */
-					__( 'Version mismatch: Docker worker %1$s is too old for plugin v%2$s (requires worker >= v%3$s). Update your Docker container image; job processing is paused.', 'sidecar-video-optimizer' ),
+					/* translators: 1: connected sidecar container version, 2: WordPress plugin version, 3: minimum required sidecar version */
+					__( 'Version mismatch: Sidecar container %1$s is too old for plugin v%2$s (requires sidecar >= v%3$s). Update your Docker container image; video processing is paused.', 'sidecar-video-optimizer' ),
 					svopt_format_version_label( $worker_ver ),
 					$plugin_ver,
 					$min_worker_sem
 				);
 			} else {
 				$result['message'] = sprintf(
-					/* translators: 1: WordPress plugin version, 2: minimum required worker version */
-					__( 'Version mismatch: Connected Docker worker is too old for plugin v%1$s (requires worker >= v%2$s). Update your Docker container image; job processing is paused.', 'sidecar-video-optimizer' ),
+					/* translators: 1: WordPress plugin version, 2: minimum required sidecar version */
+					__( 'Version mismatch: Connected sidecar container is too old for plugin v%1$s (requires sidecar >= v%2$s). Update your Docker container image; video processing is paused.', 'sidecar-video-optimizer' ),
 					$plugin_ver,
 					$min_worker_sem
 				);
@@ -610,8 +610,8 @@ function svopt_evaluate_version_compatibility(
 		$result['mismatch']   = 'plugin_too_old';
 		$worker_label         = '' !== $worker_ver ? svopt_format_version_label( $worker_ver ) : __( '(unknown version)', 'sidecar-video-optimizer' );
 		$result['message']    = sprintf(
-			/* translators: 1: WordPress plugin version, 2: connected Docker worker version, 3: minimum required plugin version */
-			__( 'Version mismatch: WordPress plugin v%1$s is too old for Docker worker %2$s (requires plugin >= v%3$s). Update the Sidecar Video Optimizer plugin in WordPress; job processing is paused.', 'sidecar-video-optimizer' ),
+			/* translators: 1: WordPress plugin version, 2: connected sidecar container version, 3: minimum required plugin version */
+			__( 'Version mismatch: WordPress plugin v%1$s is too old for sidecar container %2$s (requires plugin >= v%3$s). Update the Sidecar Video Optimizer plugin in WordPress; video processing is paused.', 'sidecar-video-optimizer' ),
 			$plugin_ver,
 			$worker_label,
 			$min_plugin_sem

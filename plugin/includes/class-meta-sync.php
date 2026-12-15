@@ -1248,7 +1248,7 @@ class SVOPT_Meta_Sync {
 		if ( $job_id <= 0 ) {
 			return new WP_Error(
 				'svopt_queue_failed',
-				__( 'Could not enqueue video into the worker job queue.', 'sidecar-video-optimizer' ),
+				__( 'Could not enqueue video into the sidecar job queue.', 'sidecar-video-optimizer' ),
 				array( 'status' => 500 )
 			);
 		}

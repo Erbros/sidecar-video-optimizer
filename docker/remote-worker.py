@@ -133,8 +133,8 @@ def evaluate_version_compatibility(
         plg_label = format_version_label(plugin_ver) if plugin_ver else "current"
         return (
             "worker_too_old",
-            f"Docker worker {format_version_label(worker_ver)} is too old for WordPress plugin {plg_label} "
-            f"(requires worker >= {req_label}). Update your Docker container image; skipping job claim.",
+            f"Sidecar container {format_version_label(worker_ver)} is too old for WordPress plugin {plg_label} "
+            f"(requires sidecar >= {req_label}). Update your Docker container image; skipping job claim.",
         )
 
     min_plugin_tuple = parse_semver_tuple(min_plg)
@@ -147,7 +147,7 @@ def evaluate_version_compatibility(
         plg_label = format_version_label(plugin_ver) if plugin_ver else "(pre-3.1)"
         return (
             "plugin_too_old",
-            f"WordPress plugin {plg_label} is too old for Docker worker {format_version_label(worker_ver)} "
+            f"WordPress plugin {plg_label} is too old for sidecar container {format_version_label(worker_ver)} "
             f"(requires plugin >= {format_version_label(min_plg)}). Update the Sidecar Video Optimizer plugin in WordPress; skipping job claim.",
         )
 

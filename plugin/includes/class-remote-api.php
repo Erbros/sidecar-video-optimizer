@@ -1208,7 +1208,7 @@ class SVOPT_Remote_API {
 
 		$params   = $request->get_json_params();
 		$params   = is_array( $params ) ? $params : array();
-		$error    = isset( $params['error'] ) ? sanitize_text_field( (string) $params['error'] ) : __( 'Worker transcode failed.', 'sidecar-video-optimizer' );
+		$error    = isset( $params['error'] ) ? sanitize_text_field( (string) $params['error'] ) : __( 'Sidecar transcode failed.', 'sidecar-video-optimizer' );
 		$settings = svopt_get_settings();
 
 		if ( 'remote' === ( $settings['mode'] ?? 'local' ) ) {
