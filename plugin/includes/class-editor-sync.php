@@ -233,6 +233,29 @@ class SVOPT_Editor_Sync {
 	}
 
 	/**
+	 * Return true when optimization is enabled and a compatible sidecar container is online and ready.
+	 *
+	 * @param array<string, mixed>|null $settings Optional preloaded plugin settings.
+	 * @return bool
+	 */
+	private function is_sidecar_ready( $settings = null ) {
+		if ( ! is_array( $settings ) ) {
+			$settings = svopt_get_settings();
+		}
+		if ( empty( $settings['enabled'] ) ) {
+			return false;
+		}
+
+		$sidecar = $this->meta_sync->get_sidecar_status();
+
+		return (
+			! empty( $sidecar['online'] ) &&
+			! empty( $sidecar['version_compatible'] ) &&
+			empty( $sidecar['uploads_missing'] )
+		);
+	}
+
+	/**
 	 * Flush any newly finished sidecar jobs and return current optimization status for a video attachment.
 	 *
 	 * @param WP_REST_Request $request REST request object.
@@ -299,6 +322,7 @@ class SVOPT_Editor_Sync {
 				'poster'              => $poster_url,
 				'poster_id'           => $poster_id,
 				'auto_featured_image' => ! empty( $settings['auto_featured_image'] ),
+				'sidecar_online'      => $this->is_sidecar_ready( $settings ),
 				'elapsed'             => $elapsed,
 				'last_error'          => $last_error,
 			)
@@ -333,6 +357,7 @@ class SVOPT_Editor_Sync {
 		$config = array(
 			'enabled'           => ! empty( $settings['enabled'] ),
 			'autoFeaturedImage' => ! empty( $settings['auto_featured_image'] ),
+			'sidecarOnline'     => $this->is_sidecar_ready( $settings ),
 			'pollIntervalMs'    => 2500,
 			'maxPollIntervalMs' => 10000,
 		);

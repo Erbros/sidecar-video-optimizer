@@ -57,12 +57,17 @@ class SVOPT_Meta_Sync {
 	 * @param int $attachment_id Deleted attachment ID.
 	 */
 	public function invalidate_attachment_cache( $attachment_id ) {
-		$rel_path = (string) get_post_meta( (int) $attachment_id, '_wp_attached_file', true );
+		$attachment_id = (int) $attachment_id;
+		$rel_path      = (string) get_post_meta( $attachment_id, '_wp_attached_file', true );
 		if ( '' !== $rel_path ) {
 			wp_cache_delete( md5( $rel_path ), self::CACHE_GROUP );
 		}
+		$prev_rel_path = (string) get_post_meta( $attachment_id, '_svopt_prev_attached_file', true );
+		if ( '' !== $prev_rel_path ) {
+			wp_cache_delete( md5( $prev_rel_path ), self::CACHE_GROUP );
+		}
 		if ( $this->job_queue ) {
-			$this->job_queue->delete_jobs_for_attachment( (int) $attachment_id );
+			$this->job_queue->delete_jobs_for_attachment( $attachment_id );
 		}
 		wp_cache_delete( 'summary', self::STATS_CACHE_GROUP );
 		wp_cache_delete( 'unprocessed_paths', self::STATS_CACHE_GROUP );
@@ -344,8 +349,14 @@ class SVOPT_Meta_Sync {
 
 					$ver = (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true );
 					if ( '' !== $ver ) {
-						$clean_src = remove_query_arg( 'v', $src_attr );
-						$processor->set_attribute( 'src', esc_url_raw( add_query_arg( 'v', rawurlencode( $ver ), $clean_src ) ) );
+						$versioned_url = $this->get_versioned_video_url( $attachment_id, $src_attr );
+						if ( '' !== $versioned_url ) {
+							$processor->set_attribute( 'src', esc_url_raw( $versioned_url ) );
+							$attachment_mime = (string) get_post_mime_type( $attachment_id );
+							if ( 0 === strpos( $attachment_mime, 'video/' ) && null !== $processor->get_attribute( 'type' ) ) {
+								$processor->set_attribute( 'type', $attachment_mime );
+							}
+						}
 					}
 				}
 			}
@@ -409,7 +420,12 @@ class SVOPT_Meta_Sync {
 					return $matches[0];
 				}
 
-				$escaped_src = esc_url( add_query_arg( 'v', rawurlencode( $ver ), remove_query_arg( 'v', $raw_url ) ) );
+				$versioned_url = $this->get_versioned_video_url( $attachment_id, $raw_url );
+				if ( '' === $versioned_url ) {
+					return $matches[0];
+				}
+
+				$escaped_src = esc_url( $versioned_url );
 				$attrs       = (string) preg_replace_callback(
 					'/(\bsrc\s*=\s*)(["\'])([^"\']+)\2/i',
 					function ( $m ) use ( $escaped_src ) {
@@ -418,6 +434,19 @@ class SVOPT_Meta_Sync {
 					$attrs,
 					1
 				);
+
+				$attachment_mime = (string) get_post_mime_type( $attachment_id );
+				if ( 0 === strpos( $attachment_mime, 'video/' ) && preg_match( '/\btype\s*=\s*(["\'])([^"\']+)\1/i', $attrs ) ) {
+					$escaped_type = esc_attr( $attachment_mime );
+					$attrs        = (string) preg_replace_callback(
+						'/(\btype\s*=\s*)(["\'])([^"\']+)\2/i',
+						function ( $m ) use ( $escaped_type ) {
+							return $m[1] . $m[2] . $escaped_type . $m[2];
+						},
+						$attrs,
+						1
+					);
+				}
 
 				return '<source' . $attrs . '>';
 			},
@@ -478,6 +507,7 @@ class SVOPT_Meta_Sync {
 			foreach ( $attachment_ids as $aid ) {
 				$cur_attached = ltrim( str_replace( '\\', '/', (string) get_post_meta( $aid, '_wp_attached_file', true ) ), '/' );
 				if ( $cur_attached === $source_rel_path ) {
+					update_post_meta( $aid, '_svopt_prev_attached_file', $source_rel_path );
 					update_attached_file( $aid, $abs_path );
 					$migrated_from_source = true;
 				}
@@ -864,7 +894,7 @@ class SVOPT_Meta_Sync {
 			return (int) $cached;
 		}
 
-		// Indexed lookup on postmeta._wp_attached_file; result is cached in wp_cache_set above.
+		// Indexed lookup on postmeta._wp_attached_file; result is cached in wp_cache_set below.
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
 		$id = (int) $wpdb->get_var(
 			$wpdb->prepare(
@@ -879,6 +909,24 @@ class SVOPT_Meta_Sync {
 				$rel_path
 			)
 		);
+
+		if ( $id <= 0 ) {
+			// Fallback lookup for offline non-MP4 URLs later migrated to .mp4; result is cached in wp_cache_set below.
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery
+			$id = (int) $wpdb->get_var(
+				$wpdb->prepare(
+					"SELECT p.ID FROM {$wpdb->posts} p
+					 INNER JOIN {$wpdb->postmeta} pm ON p.ID = pm.post_id
+					 WHERE p.post_type = 'attachment'
+					   AND p.post_status <> 'trash'
+					   AND pm.meta_key = '_svopt_prev_attached_file'
+					   AND pm.meta_value = %s
+					 ORDER BY p.ID ASC
+					 LIMIT 1",
+					$rel_path
+				)
+			);
+		}
 
 		if ( $id > 0 ) {
 			wp_cache_set( $cache_key, $id, self::CACHE_GROUP, 300 );

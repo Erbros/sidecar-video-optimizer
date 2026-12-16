@@ -47,11 +47,91 @@ class SVOPT_Upload_Handler {
 	public function init() {
 		add_filter( 'upload_mimes', array( $this, 'filter_upload_mimes' ) );
 		add_filter( 'wp_check_filetype_and_ext', array( $this, 'filter_check_filetype_and_ext' ), 10, 5 );
+		add_filter( 'wp_unique_filename', array( $this, 'avoid_mp4_stem_collision' ), 10, 4 );
 
 		// Hook both upload and sideload (do NOT use wp_handle_upload_prefilter, which Gutenberg REST bypasses).
 		add_filter( 'wp_handle_upload', array( $this, 'rename_uploaded_video_to_mp4' ) );
 		add_filter( 'wp_handle_sideload', array( $this, 'rename_uploaded_video_to_mp4' ) );
 		add_action( 'add_attachment', array( $this, 'mark_video_attachment_pending' ), 20 );
+	}
+
+	/**
+	 * Return true only when optimization is enabled and a compatible sidecar container is currently online and ready.
+	 *
+	 * @return bool
+	 */
+	private function is_sidecar_ready_for_rename() {
+		$settings = svopt_get_settings();
+		if ( empty( $settings['enabled'] ) || ! $this->meta_sync ) {
+			return false;
+		}
+
+		$sidecar = $this->meta_sync->get_sidecar_status();
+
+		return (
+			! empty( $sidecar['online'] ) &&
+			! empty( $sidecar['version_compatible'] ) &&
+			empty( $sidecar['uploads_missing'] )
+		);
+	}
+
+	/**
+	 * Prevent offline non-MP4 uploads from sharing a stem with an existing .mp4 file in the same directory.
+	 *
+	 * When the sidecar is offline, non-MP4 uploads keep their real extension instead of being renamed to .mp4.
+	 * Avoiding an existing <stem>.mp4 prevents a later Local Mode transcode from overwriting an unrelated MP4.
+	 *
+	 * @param string        $filename                 Unique filename chosen by WordPress.
+	 * @param string        $ext                      File extension (usually with leading dot).
+	 * @param string        $dir                      Target directory path.
+	 * @param callable|null $unique_filename_callback Custom unique filename callback, if any.
+	 * @return string
+	 */
+	public function avoid_mp4_stem_collision( $filename, $ext, $dir, $unique_filename_callback = null ) {
+		if ( null !== $unique_filename_callback || '' === (string) $filename || '' === (string) $dir ) {
+			return $filename;
+		}
+
+		if ( $this->is_sidecar_ready_for_rename() ) {
+			return $filename;
+		}
+
+		$raw_ext = ltrim( strtolower( (string) $ext ), '.' );
+		if ( '' === $raw_ext ) {
+			$raw_ext = strtolower( (string) pathinfo( (string) $filename, PATHINFO_EXTENSION ) );
+		}
+
+		if ( '' === $raw_ext || 'mp4' === $raw_ext || ! in_array( $raw_ext, svopt_get_enabled_video_extensions(), true ) ) {
+			return $filename;
+		}
+
+		$filename_str = (string) $filename;
+		$dot_pos      = strrpos( $filename_str, '.' );
+		if ( false === $dot_pos || 0 === $dot_pos ) {
+			return $filename;
+		}
+
+		$base_stem   = substr( $filename_str, 0, $dot_pos );
+		$actual_ext  = substr( $filename_str, $dot_pos );
+		$dir_slashed = trailingslashit( (string) $dir );
+
+		if ( ! file_exists( $dir_slashed . $base_stem . '.mp4' ) ) {
+			return $filename;
+		}
+
+		$suffix = 1;
+		while ( $suffix < 10000 ) {
+			$candidate = $base_stem . '-' . $suffix;
+			if (
+				! file_exists( $dir_slashed . $candidate . $actual_ext ) &&
+				! file_exists( $dir_slashed . $candidate . '.mp4' )
+			) {
+				return $candidate . $actual_ext;
+			}
+			$suffix++;
+		}
+
+		return $filename;
 	}
 
 	/**
@@ -214,6 +294,10 @@ class SVOPT_Upload_Handler {
 	 */
 	public function rename_uploaded_video_to_mp4( $upload ) {
 		if ( ! is_array( $upload ) || ! empty( $upload['error'] ) || empty( $upload['file'] ) ) {
+			return $upload;
+		}
+
+		if ( ! $this->is_sidecar_ready_for_rename() ) {
 			return $upload;
 		}
 

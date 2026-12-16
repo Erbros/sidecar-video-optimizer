@@ -1,6 +1,6 @@
 <?php
 /**
- * Poster manager: registration, date inheritance, Media Library display, hiding, and cleanup.
+ * Poster manager: registration, author/date inheritance, Media Library display, hiding, and cleanup.
  *
  * @package SidecarVideoOptimizer
  */
@@ -61,7 +61,8 @@ class SVOPT_Poster_Manager {
 			}
 		}
 
-		$poster_id = $this->find_existing_poster_id( $video_attachment_id, $poster_rel_path );
+		$poster_id    = $this->find_existing_poster_id( $video_attachment_id, $poster_rel_path );
+		$video_author = isset( $video_post->post_author ) ? max( 0, (int) $video_post->post_author ) : 0;
 
 		if ( $poster_id <= 0 ) {
 			$video_title = '' !== $video_post->post_title ? $video_post->post_title : pathinfo( $poster_rel_path, PATHINFO_FILENAME );
@@ -74,6 +75,7 @@ class SVOPT_Poster_Manager {
 				'post_content'   => '',
 				'post_status'    => 'inherit',
 				'post_parent'    => $video_attachment_id,
+				'post_author'    => $video_author,
 				// Inherit parent video dates so historical posters don't flood the top of the Media Library.
 				'post_date'      => $video_post->post_date,
 				'post_date_gmt'  => $video_post->post_date_gmt,
@@ -84,6 +86,16 @@ class SVOPT_Poster_Manager {
 				return 0;
 			}
 			$poster_id = (int) $inserted;
+		} elseif ( $video_author > 0 ) {
+			$poster_post = get_post( $poster_id );
+			if ( $poster_post && (int) $poster_post->post_author !== $video_author ) {
+				wp_update_post(
+					array(
+						'ID'          => $poster_id,
+						'post_author' => $video_author,
+					)
+				);
+			}
 		}
 
 		if ( ! function_exists( 'wp_generate_attachment_metadata' ) ) {

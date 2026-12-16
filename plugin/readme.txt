@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.4
+Stable tag: 3.1.5
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -70,6 +70,11 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 3.1.5 =
+* Preserved original file extensions and MIME types (such as `.mov` and `.webm`) on upload whenever video optimization is disabled or the sidecar container is offline, with `.mp4` stem-collision protection and seamless URL/MIME migration across Gutenberg Video blocks and Classic `<video>`/`<source>` HTML once the sidecar reconnects.
+* Skipped the Gutenberg Video block optimizing spinner when the sidecar container is offline so uploaded videos preview immediately in the editor while showing **Queued — waiting for sidecar** in the Block Inspector.
+* Inherited the parent video's author (`post_author`) on generated poster attachments.
 
 = 3.1.4 =
 * Allowed web-compliant H.264 MP4s with 44.1 kHz or 48 kHz mono/stereo AAC audio to fast-path directly in the Docker sidecar (matching the WordPress pre-check) instead of unnecessarily resampling audio to 48 kHz stereo.
@@ -138,6 +143,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 3.1.5 =
+Preserves native video extensions and previews uploads immediately in the block editor when the sidecar is offline, seamlessly migrating URLs once online, and inherits the original video author on generated posters.
 
 = 3.1.4 =
 Allows 44.1 kHz and mono AAC audio in compliant H.264 MP4s to fast-path without unnecessary audio re-encoding, and logs the exact remux reason whenever lossless h264_copy runs.

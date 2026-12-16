@@ -37,14 +37,17 @@
 	var config = window.svoptEditorConfig || {
 		enabled: true,
 		autoFeaturedImage: true,
+		sidecarOnline: false,
 		pollIntervalMs: 2500,
 		maxPollIntervalMs: 10000,
 	};
 
-	function formatStatusLabel( status ) {
+	function formatStatusLabel( status, isSidecarOnline ) {
 		switch ( status ) {
 			case 'pending':
-				return __( 'Optimizing in background…', 'sidecar-video-optimizer' );
+				return isSidecarOnline
+					? __( 'Optimizing in background…', 'sidecar-video-optimizer' )
+					: __( 'Queued — waiting for sidecar', 'sidecar-video-optimizer' );
 			case 'transcoded':
 				return __( 'Optimized (H.264 MP4)', 'sidecar-video-optimizer' );
 			case 'fast_path':
@@ -155,6 +158,10 @@
 			var allowRawPreview = previewTuple[ 0 ];
 			var setAllowRawPreview = previewTuple[ 1 ];
 
+			var sidecarTuple = useState( Boolean( config.sidecarOnline ) );
+			var sidecarOnline = sidecarTuple[ 0 ];
+			var setSidecarOnline = sidecarTuple[ 1 ];
+
 			var pollTuple = useState( 0 );
 			var pollTrigger = pollTuple[ 0 ];
 			var setPollTrigger = pollTuple[ 1 ];
@@ -189,10 +196,10 @@
 						}
 					}
 
-					function computeDelay( elapsedSec ) {
+					function computeDelay( elapsedSec, isOnline ) {
 						var base = config.pollIntervalMs || 2500;
 						var max = config.maxPollIntervalMs || 10000;
-						if ( elapsedSec >= 180 ) {
+						if ( ! isOnline || elapsedSec >= 180 ) {
 							return max;
 						}
 						if ( elapsedSec >= 60 ) {
@@ -284,11 +291,19 @@
 
 								consecutiveErrors = 0;
 
+								var nextSidecarOnline =
+									typeof data.sidecar_online === 'boolean'
+										? data.sidecar_online
+										: Boolean( config.sidecarOnline );
+								if ( typeof data.sidecar_online === 'boolean' ) {
+									setSidecarOnline( data.sidecar_online );
+								}
+
 								if ( data.status === 'pending' ) {
 									wasPendingRef.current = true;
 									setStatus( 'pending' );
 									setElapsed( data.elapsed || 0 );
-									scheduleNext( computeDelay( data.elapsed || 0 ) );
+									scheduleNext( computeDelay( data.elapsed || 0, nextSidecarOnline ) );
 								} else if ( data.status === 'transcoded' || data.status === 'fast_path' ) {
 									applyCompletedState( data );
 								} else if ( data.status === 'stale' ) {
@@ -342,11 +357,11 @@
 			);
 
 			var effectiveStatus =
-				! isUploadingBlob && status === null && wasBlobRef.current && config.enabled && id > 0
+				! isUploadingBlob && status === null && wasBlobRef.current && config.enabled && sidecarOnline && id > 0
 					? 'pending'
 					: status;
 
-			var showPlaceholder = effectiveStatus === 'pending' && ! allowRawPreview;
+			var showPlaceholder = effectiveStatus === 'pending' && sidecarOnline && ! allowRawPreview;
 			var blockKey = version ? props.clientId + '-' + version : props.clientId;
 			var inspectorStatus = effectiveStatus || 'idle';
 
@@ -365,7 +380,7 @@
 									'p',
 									{ className: 'svopt-inspector-status' },
 									createElement( 'strong', null, __( 'Status: ', 'sidecar-video-optimizer' ) ),
-									formatStatusLabel( inspectorStatus )
+									formatStatusLabel( inspectorStatus, sidecarOnline )
 								),
 								effectiveStatus === 'pending' && allowRawPreview
 									? createElement(
