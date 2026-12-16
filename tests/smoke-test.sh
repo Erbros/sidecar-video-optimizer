@@ -303,8 +303,8 @@ CASE_K_MISSED="$TEST_DIR/2026/12/missed_during_reboot.mp4"
 CASE_K_OLDER="$TEST_DIR/2026/12/older_untracked.mp4"
 ffmpeg -nostdin -y -v error \
     -f lavfi -i "testsrc2=size=640x360:rate=30:duration=2" \
-    -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" \
-    -c:v libx264 -pix_fmt yuv420p -c:a aac -ac 1 -ar 44100 -b:a 96k \
+    -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+    -c:v libx264 -pix_fmt yuv420p -c:a ac3 -ac 2 -ar 48000 -b:a 128k \
     -f mp4 "$CASE_K_MISSED"
 cp "$CASE_K_MISSED" "$CASE_K_OLDER"
 
@@ -672,5 +672,46 @@ test "$(printf '%s' "$PROBE_P3" | jq -r '[.streams[] | select(.codec_type=="vide
 test "$(printf '%s' "$PROBE_P3" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "1"
 test "$(printf '%s' "$PROBE_P3" | jq -r '[.streams[] | select(.codec_type=="audio")][0].codec_name')" = "aac"
 test "$(printf '%s' "$PROBE_P3" | jq -r '.format.tags.comment // ""')" = "wp-optimized"
+
+echo "Case Q: 44.1 kHz mono/stereo AAC fast-paths cleanly; non-AAC audio triggers h264_copy with logged reason..."
+CASE_Q1="$TEST_DIR/2026/12/youtube_44k_aac.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -c:a aac -ac 2 -ar 44100 -b:a 128k \
+  -f mp4 "$CASE_Q1"
+SIZE_Q1="$(file_size_bytes "$CASE_Q1")"
+"$WATCH_SCRIPT" --process-once "$CASE_Q1"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
+test "$(file_size_bytes "$CASE_Q1")" = "$SIZE_Q1"
+
+CASE_Q1B="$TEST_DIR/2026/12/mono_44k_aac.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=44100:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -c:a aac -ac 1 -ar 44100 -b:a 96k \
+  -f mp4 "$CASE_Q1B"
+SIZE_Q1B="$(file_size_bytes "$CASE_Q1B")"
+"$WATCH_SCRIPT" --process-once "$CASE_Q1B"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
+test "$(file_size_bytes "$CASE_Q1B")" = "$SIZE_Q1B"
+
+CASE_Q2="$TEST_DIR/2026/12/non_aac_remux.mp4"
+ffmpeg -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -c:a ac3 -ac 2 -ar 48000 -b:a 128k \
+  -f mp4 "$CASE_Q2"
+Q2_LOG="$("$WATCH_SCRIPT" --process-once "$CASE_Q2" 2>&1)"
+printf '%s\n' "$Q2_LOG" | grep -q 'reason=audio:ac3/2ch/48000Hz'
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "h264_copy"
+PROBE_Q2="$(ffprobe -v quiet -print_format json -show_format -show_streams "$CASE_Q2")"
+test "$(printf '%s' "$PROBE_Q2" | jq -r '[.streams[] | select(.codec_type=="audio")][0].codec_name')" = "aac"
+test "$(printf '%s' "$PROBE_Q2" | jq -r '[.streams[] | select(.codec_type=="audio")][0].channels')" = "2"
+test "$(printf '%s' "$PROBE_Q2" | jq -r '[.streams[] | select(.codec_type=="audio")][0].sample_rate')" = "48000"
 
 echo "CI_SMOKE_TEST_PASSED"

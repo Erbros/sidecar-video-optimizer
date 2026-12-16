@@ -1065,7 +1065,6 @@ process_video() {
         RPReplay*)
             if { [ "$rotation" = "90" ] || [ "$rotation" = "270" ]; } && [ "$v_width" -gt "$v_height" ] 2>/dev/null; then
                 use_noautorotate="true"
-                log_msg "INFO" "Detected RPReplay landscape quirk ($base: ${v_width}x${v_height}, rotation=$rotation), applying -noautorotate"
             fi
             ;;
     esac
@@ -1202,18 +1201,38 @@ process_video() {
     if [ $((v_width % 2)) -ne 0 ] || [ $((v_height % 2)) -ne 0 ]; then video_stream_compatible="false"; fi
 
     local format_compatible="$video_stream_compatible"
-    if [ "$ext" != "mp4" ]; then format_compatible="false"; fi
-    if [ "$major_brand" = "qt" ]; then format_compatible="false"; fi
+    local remux_reasons=""
+    if [ "$ext" != "mp4" ]; then
+        format_compatible="false"
+        remux_reasons="${remux_reasons:+${remux_reasons},}ext:${ext}"
+    fi
+    if [ "$major_brand" = "qt" ]; then
+        format_compatible="false"
+        remux_reasons="${remux_reasons:+${remux_reasons},}brand:qt"
+    fi
     case "$format_name" in
         *mp4*) ;;
-        *) format_compatible="false" ;;
+        *)
+            format_compatible="false"
+            remux_reasons="${remux_reasons:+${remux_reasons},}container:${format_name}"
+            ;;
     esac
     if [ "$skipped_audio_count" -gt 0 ]; then
         format_compatible="false"
+        remux_reasons="${remux_reasons:+${remux_reasons},}unsupported_audio:${skipped_audio_list}"
     fi
     if [ "$has_audio" = "true" ]; then
-        if [ "$a_codec" != "aac" ] || [ "$a_channels" -ne 2 ] 2>/dev/null || [ "$a_sample_rate" -ne 48000 ] 2>/dev/null; then
+        local audio_compatible="true"
+        if [ "$a_codec" != "aac" ]; then
+            audio_compatible="false"
+        elif ! { [ "$a_channels" -eq 1 ] 2>/dev/null || [ "$a_channels" -eq 2 ] 2>/dev/null; }; then
+            audio_compatible="false"
+        elif ! { [ "$a_sample_rate" -eq 44100 ] 2>/dev/null || [ "$a_sample_rate" -eq 48000 ] 2>/dev/null; }; then
+            audio_compatible="false"
+        fi
+        if [ "$audio_compatible" != "true" ]; then
             format_compatible="false"
+            remux_reasons="${remux_reasons:+${remux_reasons},}audio:${a_codec}/${a_channels}ch/${a_sample_rate}Hz"
         fi
     fi
 
@@ -1267,6 +1286,7 @@ process_video() {
 
     local -a input_args=("-protocol_whitelist" "file,pipe")
     if [ "$use_noautorotate" = "true" ]; then
+        log_msg "INFO" "Detected RPReplay landscape quirk ($base: ${v_width}x${v_height}, rotation=$rotation), applying -noautorotate"
         input_args+=("-noautorotate")
         if ffmpeg_supports_display_rotation; then
             input_args+=("-display_rotation:v:0" "0")
@@ -1287,9 +1307,13 @@ process_video() {
     local transcode_ok="false"
 
     # Tier -1: Direct lossless H.264 remux when video stream is already web-compliant and within Fast-Path Max Bitrate
-    # (e.g. strips unsupported audio tracks like iPhone apac, fixes .mov/qt container, or normalizes audio without re-encoding video)
+    # (e.g. strips unsupported audio tracks like iPhone apac, fixes .mov/qt container, or normalizes non-AAC audio without re-encoding video)
     if [ "$video_stream_compatible" = "true" ] && [ "$format_compatible" != "true" ] && bitrate_within_cap "$CFG_MAX_BITRATE" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate"; then
-        log_msg "INFO" "Remuxing compatible H.264 stream losslessly (h264_copy, ${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}): $rel_path -> $target_rel_path"
+        local remux_reason_note=""
+        if [ -n "$remux_reasons" ]; then
+            remux_reason_note=", reason=${remux_reasons}"
+        fi
+        log_msg "INFO" "Remuxing compatible H.264 stream losslessly (h264_copy, ${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}${remux_reason_note}): $rel_path -> $target_rel_path"
         write_status "processing" "$rel_path" "h264_copy"
         if run_throttled ffmpeg -nostdin -y -v error -protocol_whitelist file,pipe \
             -i "$filepath" \
