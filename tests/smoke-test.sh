@@ -392,7 +392,7 @@ if [[ "\$args" == *"-c:v h264_nvenc"* ]]; then
   for tok in "\$@"; do
     if [ "\$tok" = "h264_nvenc" ]; then
       rewritten+=("libx264")
-    elif [ "\$tok" = "p4" ]; then
+    elif [[ "\$tok" =~ ^p[1-7]$ ]]; then
       rewritten+=("ultrafast")
     elif [ "\$tok" = "vbr" ]; then
       rewritten+=("-crf")
@@ -706,12 +706,126 @@ ffmpeg -nostdin -y -v error \
   -c:a ac3 -ac 2 -ar 48000 -b:a 128k \
   -f mp4 "$CASE_Q2"
 Q2_LOG="$("$WATCH_SCRIPT" --process-once "$CASE_Q2" 2>&1)"
-printf '%s\n' "$Q2_LOG" | grep -q 'reason=audio:ac3/2ch/48000Hz'
+grep -q 'reason=audio:ac3/2ch/48000Hz' <<< "$Q2_LOG"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
 test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "h264_copy"
 PROBE_Q2="$(ffprobe -v quiet -print_format json -show_format -show_streams "$CASE_Q2")"
 test "$(printf '%s' "$PROBE_Q2" | jq -r '[.streams[] | select(.codec_type=="audio")][0].codec_name')" = "aac"
 test "$(printf '%s' "$PROBE_Q2" | jq -r '[.streams[] | select(.codec_type=="audio")][0].channels')" = "2"
 test "$(printf '%s' "$PROBE_Q2" | jq -r '[.streams[] | select(.codec_type=="audio")][0].sample_rate')" = "48000"
+
+echo "Case R: Advanced Encoding Settings (max_fps, remove_audio, encode_preset) across fast-path, remux, GPU, and CPU tiers..."
+
+# R1: max_fps=30 caps a 60 fps clip to 30 fps, leaves a 24 fps compliant clip on fast-path without upsampling,
+# and re-encodes a previously wp-optimized 60 fps clip on force re-check
+jq '. + {"max_width": 1920, "max_height": 1080, "max_bitrate": 6000000, "transcode_max_bitrate": 6000000, "prefer_vaapi": false, "crf": 23, "max_fps": 30, "encode_preset": "balanced", "remove_audio": false}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+
+CASE_R_60="$TEST_DIR/2026/12/adv_60fps.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=60:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -an -f mp4 "$CASE_R_60"
+"$WATCH_SCRIPT" --process-once "$CASE_R_60"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+PROBE_R_60="$(ffprobe -v quiet -print_format json -show_streams "$CASE_R_60")"
+test "$(printf '%s' "$PROBE_R_60" | jq -r '[.streams[] | select(.codec_type=="video")][0].avg_frame_rate')" = "30/1"
+
+CASE_R_24="$TEST_DIR/2026/12/adv_24fps.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -an -f mp4 "$CASE_R_24"
+SIZE_R_24="$(file_size_bytes "$CASE_R_24")"
+"$WATCH_SCRIPT" --process-once "$CASE_R_24"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
+test "$(file_size_bytes "$CASE_R_24")" = "$SIZE_R_24"
+
+# Previously wp-optimized 60 fps file re-checked after enabling max_fps=30 must re-transcode down to 30/1
+CASE_R_OPT60="$TEST_DIR/2026/12/adv_wpopt_60fps.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=60:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -metadata comment=wp-optimized -an -f mp4 "$CASE_R_OPT60"
+"$WATCH_SCRIPT" --process-once --force-sync "$CASE_R_OPT60"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+PROBE_R_OPT60="$(ffprobe -v quiet -print_format json -show_streams "$CASE_R_OPT60")"
+test "$(printf '%s' "$PROBE_R_OPT60" | jq -r '[.streams[] | select(.codec_type=="video")][0].avg_frame_rate')" = "30/1"
+
+# R2: remove_audio=true losslessly remuxes compliant H.264 MP4 with audio (h264_copy, reason=remove_audio),
+# strips audio during full transcode, and fast-paths already-silent compliant MP4s
+jq '. + {"max_fps": 0, "remove_audio": true}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+
+CASE_R_STRIP_REMUX="$TEST_DIR/2026/12/adv_strip_remux.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -c:a aac -ac 2 -ar 48000 -b:a 128k \
+  -f mp4 "$CASE_R_STRIP_REMUX"
+R_STRIP_LOG="$("$WATCH_SCRIPT" --process-once "$CASE_R_STRIP_REMUX" 2>&1)"
+grep -q 'reason=remove_audio' <<< "$R_STRIP_LOG"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .codec)" = "h264_copy"
+PROBE_R_STRIP="$(ffprobe -v quiet -print_format json -show_streams "$CASE_R_STRIP_REMUX")"
+test "$(printf '%s' "$PROBE_R_STRIP" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "0"
+
+CASE_R_STRIP_TRANS="$TEST_DIR/2026/12/adv_strip_transcode.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -f lavfi -i "sine=frequency=440:sample_rate=48000:duration=2" \
+  -c:v libx264 -pix_fmt yuvj420p -color_range pc -c:a aac -ac 2 -ar 48000 -b:a 128k \
+  -f mp4 "$CASE_R_STRIP_TRANS"
+"$WATCH_SCRIPT" --process-once "$CASE_R_STRIP_TRANS"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "transcoded"
+PROBE_R_STRIP_T="$(ffprobe -v quiet -print_format json -show_streams "$CASE_R_STRIP_TRANS")"
+test "$(printf '%s' "$PROBE_R_STRIP_T" | jq -r '[.streams[] | select(.codec_type=="audio")] | length')" = "0"
+
+CASE_R_SILENT="$TEST_DIR/2026/12/adv_already_silent.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=24:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -colorspace bt709 -color_primaries bt709 -color_trc bt709 -color_range tv \
+  -an -f mp4 "$CASE_R_SILENT"
+SIZE_R_SILENT="$(file_size_bytes "$CASE_R_SILENT")"
+"$WATCH_SCRIPT" --process-once "$CASE_R_SILENT"
+test "$(tail -n 1 "$QUEUE_FILE" | jq -r .status)" = "fast_path"
+test "$(file_size_bytes "$CASE_R_SILENT")" = "$SIZE_R_SILENT"
+
+# R3: encode_preset maps fast -> NVENC p3 / libx264 faster, quality -> NVENC p6 / libx264 slow
+jq '. + {"max_bitrate": 500000, "prefer_vaapi": true, "max_fps": 0, "remove_audio": false, "encode_preset": "fast"}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+CASE_R_FAST="$TEST_DIR/2026/12/adv_preset_fast.mp4"
+cp "$CASE_L_BASE" "$CASE_R_FAST"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=true ENABLE_VAAPI=false MOCK_NVENC_PROBE_OK=true MOCK_NVENC_ENCODE_OK=false \
+    "$WATCH_SCRIPT" --process-once "$CASE_R_FAST"
+grep -q '^NVENC:.*-preset p3 ' "$MOCK_LOG"
+grep -q '^CPU:.*-preset faster ' "$MOCK_LOG"
+
+jq '. + {"encode_preset": "quality"}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+CASE_R_QUAL="$TEST_DIR/2026/12/adv_preset_quality.mp4"
+cp "$CASE_L_BASE" "$CASE_R_QUAL"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=true ENABLE_VAAPI=false MOCK_NVENC_PROBE_OK=true MOCK_NVENC_ENCODE_OK=false \
+    "$WATCH_SCRIPT" --process-once "$CASE_R_QUAL"
+grep -q '^NVENC:.*-preset p6 ' "$MOCK_LOG"
+grep -q '^CPU:.*-preset slow ' "$MOCK_LOG"
+
+# R4: VAAPI mock command line preserves scale_vaapi on hw decode and passes -r 30 when max_fps=30
+jq '. + {"max_fps": 30, "encode_preset": "balanced"}' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp"
+mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+CASE_R_VAAPI60="$TEST_DIR/2026/12/adv_vaapi_60fps.mp4"
+"$REAL_FFMPEG" -nostdin -y -v error \
+  -f lavfi -i "testsrc2=size=640x360:rate=60:duration=2" \
+  -c:v libx264 -pix_fmt yuv420p -b:v 800k -an -f mp4 "$CASE_R_VAAPI60"
+: > "$MOCK_LOG"
+PATH="$MOCK_BIN:$PATH" ENABLE_NVENC=false ENABLE_VAAPI=true VAAPI_DEVICE="$MOCK_DRI" \
+    "$WATCH_SCRIPT" --process-once "$CASE_R_VAAPI60"
+grep -q '^VAAPI\[drv=\]:.*-vf scale_vaapi=.* -r 30 ' "$MOCK_LOG"
+grep -q '^CPU:.*-vf fps=30,scale=' "$MOCK_LOG"
+PROBE_R_VAAPI60="$(ffprobe -v quiet -print_format json -show_streams "$CASE_R_VAAPI60")"
+test "$(printf '%s' "$PROBE_R_VAAPI60" | jq -r '[.streams[] | select(.codec_type=="video")][0].avg_frame_rate')" = "30/1"
 
 echo "CI_SMOKE_TEST_PASSED"

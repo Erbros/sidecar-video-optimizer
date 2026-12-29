@@ -40,18 +40,25 @@ class MockWordPressState:
         max_chunk_bytes=65536,
         mode="remote",
         uploads_dir=None,
-        plugin_version="3.1.0",
-        min_worker_version="3.0.0",
+        plugin_version="4.0.0",
+        min_worker_version="4.0.0",
         version_mismatch="",
+        site_id=None,
+        site_domain="",
+        override_head_sha256=None,
     ):
         self.secret = secret
         self.job_spec = job_spec
         self.max_chunk_bytes = max_chunk_bytes
         self.mode = mode
+        self.claimed_mode = mode
         self.uploads_dir = uploads_dir
         self.plugin_version = plugin_version
         self.min_worker_version = min_worker_version
         self.version_mismatch = version_mismatch
+        self.site_id = site_id if site_id is not None else hashlib.sha256(f"site-{secret}".encode("utf-8")).hexdigest()[:16]
+        self.site_domain = site_domain
+        self.override_head_sha256 = override_head_sha256
         self.claimed = False
         self.seen_nonces = set()
         self.heartbeats = []
@@ -184,6 +191,9 @@ def make_handler(state):
 
             if route == f"{ns}/worker/heartbeat":
                 data = json.loads(body.decode("utf-8")) if body else {}
+                req_mode = str(data.get("mode") or state.mode).strip().lower()
+                if req_mode in ("local", "remote"):
+                    state.mode = req_mode
                 with state.lock:
                     state.heartbeats.append(data)
                     pending = 0 if state.claimed or state.completed else 1
@@ -192,6 +202,8 @@ def make_handler(state):
                     {
                         "ok": True,
                         "mode": state.mode,
+                        "site_id": state.site_id,
+                        "site_domain": state.site_domain,
                         "enabled": True,
                         "pending_jobs": pending,
                         "max_chunk_bytes": state.max_chunk_bytes,
@@ -206,21 +218,28 @@ def make_handler(state):
 
             if route == f"{ns}/worker/claim":
                 req_data = json.loads(body.decode("utf-8")) if body else {}
-                req_mode = str(req_data.get("mode") or "").strip().lower()
-                if req_mode in ("local", "remote") and req_mode != state.mode:
-                    self._send_json(409, {"code": "svopt_mode_mismatch"})
-                    return
+                req_mode = str(req_data.get("mode") or state.mode).strip().lower()
+                if req_mode in ("local", "remote"):
+                    state.mode = req_mode
+                    state.claimed_mode = req_mode
                 with state.lock:
                     if state.claimed or state.completed:
                         job_out = None
                     else:
                         state.claimed = True
+                        head_sha = ""
+                        if state.claimed_mode == "local":
+                            if state.override_head_sha256 is not None:
+                                head_sha = state.override_head_sha256
+                            else:
+                                head_sha = WORKER.compute_head_sha256(state.job_spec["source_file"], 4096)
                         job_out = {
                             "id": job_id,
                             "attachment_id": state.job_spec["attachment_id"],
                             "rel_path": state.job_spec["rel_path"],
                             "filename": os.path.basename(state.job_spec["rel_path"]),
                             "filesize": os.path.getsize(state.job_spec["source_file"]),
+                            "source_head_sha256": head_sha,
                             "already_optimized": bool(state.job_spec.get("already_optimized", False)),
                             "skip_reason": str(state.job_spec.get("skip_reason", "")),
                             "width": int(state.job_spec.get("width", 0)),
@@ -234,7 +253,7 @@ def make_handler(state):
                     200,
                     {
                         "job": job_out,
-                        "mode": state.mode,
+                        "mode": state.claimed_mode,
                         "enabled": True,
                         "max_chunk_bytes": state.max_chunk_bytes,
                         "settings": state.job_spec["settings"],
@@ -356,34 +375,106 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         os.environ.update(self.orig_env)
         subprocess.run(["rm", "-rf", self.tmpdir], check=False)
 
-    def test_site_env_loading_single_multi_secret_file_and_https_guard(self):
+    def test_site_env_loading_v4_validation_and_directory_collision_guards(self):
         secret_file = os.path.join(self.tmpdir, "site2.secret")
         with open(secret_file, "w", encoding="utf-8") as fh:
             fh.write("file-secret-value\n")
 
-        for k in list(os.environ.keys()):
-            if k.startswith("WP_") or k == "ALLOW_INSECURE_HTTP":
-                del os.environ[k]
+        dir1 = os.path.join(self.tmpdir, "uploads-site1")
+        dir3 = os.path.join(self.tmpdir, "uploads-site3")
+        dir1_sub = os.path.join(dir1, "nested")
+        dir1_link = os.path.join(self.tmpdir, "uploads-site1-link")
+        os.makedirs(dir1_sub, exist_ok=True)
+        os.makedirs(dir3, exist_ok=True)
+        os.symlink(dir1, dir1_link)
 
-        os.environ["WP_URL"] = "https://primary.example/blog/"
-        os.environ["WP_SECRET"] = "primary-secret"
-        os.environ["WP_SITE_1_URL"] = "https://site1.example"
+        def clear_wp_env():
+            for k in list(os.environ.keys()):
+                if k.startswith("WP_") or k == "ALLOW_INSECURE_HTTP":
+                    del os.environ[k]
+
+        # 1. Clean break: legacy WP_URL / WP_SECRET must raise a clear v4.0.0 migration error
+        clear_wp_env()
+        os.environ["WP_URL"] = "https://legacy.example"
+        os.environ["WP_SECRET"] = "legacy-secret"
+        with self.assertRaises(ValueError) as ctx_legacy:
+            WORKER.load_sites_from_env()
+        self.assertIn("v4.0.0", str(ctx_legacy.exception))
+
+        # 2. Valid mixed Local + Remote sites with numbered WP_SITE_N_* env vars
+        clear_wp_env()
+        os.environ["WP_SITE_1_URL"] = "https://site1.example/blog/"
         os.environ["WP_SITE_1_SECRET"] = "site1-secret"
+        os.environ["WP_SITE_1_UPLOADS_DIR"] = dir1
         os.environ["WP_SITE_2_URL"] = "https://site2.example/"
         os.environ["WP_SITE_2_SECRET_FILE"] = secret_file
+        os.environ["WP_SITE_3_URL"] = "https://site3.example"
+        os.environ["WP_SITE_3_SECRET"] = "site3-secret"
+        os.environ["WP_SITE_3_UPLOADS_DIR"] = dir3
 
         sites = WORKER.load_sites_from_env()
         self.assertEqual(len(sites), 3)
-        self.assertEqual(sites[0]["url"], "https://primary.example/blog")
-        self.assertEqual(sites[1]["secret"], "site1-secret")
-        self.assertEqual(sites[2]["secret"], "file-secret-value")
+        self.assertEqual(sites[0]["url"], "https://site1.example/blog")
+        self.assertEqual(sites[0]["configured_mode"], "local")
+        self.assertEqual(sites[0]["uploads_dir"], os.path.normpath(dir1))
+        self.assertEqual(sites[1]["secret"], "file-secret-value")
+        self.assertEqual(sites[1]["configured_mode"], "remote")
+        self.assertEqual(sites[1]["uploads_dir"], "")
+        self.assertEqual(sites[2]["configured_mode"], "local")
+        self.assertEqual(sites[2]["uploads_dir"], os.path.normpath(dir3))
 
-        os.environ["WP_URL"] = "http://insecure.example"
+        # 3. HTTPS guard without ALLOW_INSECURE_HTTP=true
+        os.environ["WP_SITE_1_URL"] = "http://insecure.example"
         with self.assertRaises(ValueError):
             WORKER.load_sites_from_env(allow_insecure_http=False)
-
         sites_http = WORKER.load_sites_from_env(allow_insecure_http=True)
         self.assertEqual(sites_http[0]["url"], "http://insecure.example")
+
+        # 4. Duplicate URL rejection
+        os.environ["WP_SITE_1_URL"] = "https://site1.example"
+        os.environ["WP_SITE_2_URL"] = "https://site1.example/"
+        with self.assertRaises(ValueError) as ctx_dup_url:
+            WORKER.load_sites_from_env()
+        self.assertIn("Duplicate WordPress URL", str(ctx_dup_url.exception))
+
+        # 5. Identical UPLOADS_DIR rejection
+        os.environ["WP_SITE_2_URL"] = "https://site2.example"
+        os.environ["WP_SITE_3_UPLOADS_DIR"] = dir1
+        with self.assertRaises(ValueError) as ctx_dup_dir:
+            WORKER.load_sites_from_env()
+        self.assertIn("same or overlapping", str(ctx_dup_dir.exception))
+
+        # 6. Nested / overlapping UPLOADS_DIR rejection
+        os.environ["WP_SITE_3_UPLOADS_DIR"] = dir1_sub
+        with self.assertRaises(ValueError) as ctx_nested:
+            WORKER.load_sites_from_env()
+        self.assertIn("same or overlapping", str(ctx_nested.exception))
+
+        # 7. Symlinked UPLOADS_DIR resolving to same target rejection
+        os.environ["WP_SITE_3_UPLOADS_DIR"] = dir1_link
+        with self.assertRaises(ValueError) as ctx_sym:
+            WORKER.load_sites_from_env()
+        self.assertIn("resolve to the same", str(ctx_sym.exception))
+
+        # 8. Bind-mounted duplicate host directory (distinct container paths, identical st_dev/st_ino)
+        os.environ["WP_SITE_3_UPLOADS_DIR"] = dir3
+        orig_stat = WORKER.os.stat
+        fake_st = orig_stat(dir1)
+        try:
+            WORKER.os.stat = lambda p, *a, **kw: fake_st if os.path.normpath(p) in (os.path.normpath(dir1), os.path.normpath(dir3)) else orig_stat(p, *a, **kw)
+            with self.assertRaises(ValueError) as ctx_ino:
+                WORKER.load_sites_from_env()
+            self.assertIn("device/inode", str(ctx_ino.exception))
+        finally:
+            WORKER.os.stat = orig_stat
+
+        # 9. Orphaned WP_SITE_N_UPLOADS_DIR without WP_SITE_N_URL must fail loudly
+        clear_wp_env()
+        os.environ["WP_SITE_1_URL"] = "https://site1.example"
+        os.environ["WP_SITE_1_SECRET"] = "site1-secret"
+        os.environ["WP_SITE_2_UPLOADS_DIR"] = dir3
+        with self.assertRaises(ValueError):
+            WORKER.load_sites_from_env()
 
     def test_end_to_end_multisite_transcode_chunked_and_fastpath_and_hmac_replay(self):
         # 1. Create an unoptimized test clip (mono 44.1kHz audio + higher bitrate so output > 64KB)
@@ -495,6 +586,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         state1 = MockWordPressState(
             secret="a" * 64,
             max_chunk_bytes=65536,  # 64 KB chunks -> forces multiple chunks!
+            site_domain="alpha.example.org",
             job_spec={
                 "id": 101,
                 "attachment_id": 501,
@@ -507,6 +599,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         state2 = MockWordPressState(
             secret="b" * 64,
             max_chunk_bytes=65536,
+            site_domain="beta.example.org/news",
             job_spec={
                 "id": 202,
                 "attachment_id": 502,
@@ -602,18 +695,21 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             self.assertGreater(len(state1.job_heartbeats), 0)
             self.assertEqual(state1.job_heartbeats[0]["current_codec"], "libx264")
 
-            # Configure multi-site env (primary + WP_SITE_1 via *_SECRET_FILE)
+            # Configure multi-site v4 env (WP_SITE_1 + WP_SITE_2 via *_SECRET_FILE)
             secret2_file = os.path.join(self.tmpdir, "site2.key")
             with open(secret2_file, "w", encoding="utf-8") as fh:
                 fh.write(state2.secret)
 
+            for k in list(os.environ.keys()):
+                if k.startswith("WP_"):
+                    del os.environ[k]
             os.environ["ALLOW_INSECURE_HTTP"] = "true"
             os.environ["ENABLE_VAAPI"] = "false"
             os.environ["JOB_HEARTBEAT_SECONDS"] = "1"
-            os.environ["WP_URL"] = url1
-            os.environ["WP_SECRET"] = state1.secret
-            os.environ["WP_SITE_1_URL"] = url2
-            os.environ["WP_SITE_1_SECRET_FILE"] = secret2_file
+            os.environ["WP_SITE_1_URL"] = url1
+            os.environ["WP_SITE_1_SECRET"] = state1.secret
+            os.environ["WP_SITE_2_URL"] = url2
+            os.environ["WP_SITE_2_SECRET_FILE"] = secret2_file
 
             sites = WORKER.load_sites_from_env()
             work_dir = os.path.join(self.tmpdir, "work")
@@ -621,6 +717,8 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
 
             ran = WORKER.run_poll_cycle(sites, "ci-worker", int(time.time()), work_dir, WATCH_SCRIPT_PATH)
             self.assertTrue(ran)
+            self.assertEqual(sites[0]["name"], "alpha.example.org")
+            self.assertEqual(sites[1]["name"], "beta.example.org/news")
 
             # Verify Site 1 transcoded and uploaded in >= 2 chunks
             self.assertIsNone(state1.failed)
@@ -864,13 +962,19 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             srv_redir.shutdown()
             srv_redir.server_close()
 
-    def test_local_mode_direct_io_zero_http_transfer_zero_svopt_and_auto_mode(self):
-        uploads_dir = os.path.join(self.tmpdir, "local-uploads")
-        sub_dir = os.path.join(uploads_dir, "2026", "12")
-        os.makedirs(sub_dir, exist_ok=True)
+    def test_multi_local_and_mixed_remote_direct_io_duplicate_site_id_and_crosswired_mount_guards(self):
+        uploads_dir_1 = os.path.join(self.tmpdir, "local-uploads-site1")
+        uploads_dir_2 = os.path.join(self.tmpdir, "local-uploads-site2")
+        uploads_dir_wrong = os.path.join(self.tmpdir, "local-uploads-wrong")
+        sub_dir_1 = os.path.join(uploads_dir_1, "2026", "12")
+        sub_dir_2 = os.path.join(uploads_dir_2, "2026", "12")
+        sub_dir_wrong = os.path.join(uploads_dir_wrong, "2026", "12")
+        os.makedirs(sub_dir_1, exist_ok=True)
+        os.makedirs(sub_dir_2, exist_ok=True)
+        os.makedirs(sub_dir_wrong, exist_ok=True)
 
-        # 1. Create an unoptimized local video + an orphaned temp file to verify cleanup
-        local_raw = os.path.join(sub_dir, "local_raw.mp4")
+        # 1. Create an unoptimized local video in Site 1 + an orphaned temp file to verify cleanup
+        local_raw = os.path.join(sub_dir_1, "local_raw.mp4")
         subprocess.run(
             [
                 "ffmpeg",
@@ -907,16 +1011,16 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             check=True,
         )
 
-        orphan_tmp = os.path.join(sub_dir, ".aborted.mp4.svopt.tmp")
+        orphan_tmp = os.path.join(sub_dir_1, ".aborted.mp4.svopt.tmp")
         with open(orphan_tmp, "wb") as fh:
             fh.write(b"partial")
-        removed = WORKER.cleanup_orphaned_local_tmp_files(uploads_dir)
+        removed = WORKER.cleanup_orphaned_local_tmp_files(uploads_dir_1)
         self.assertEqual(removed, 1)
         self.assertFalse(os.path.exists(orphan_tmp))
         self.assertTrue(os.path.isfile(local_raw))
 
-        # 2. Create an already wp-optimized video for Local Mode fast-path poster extraction
-        local_opt = os.path.join(sub_dir, "local_preopt.mp4")
+        # 2. Create an already wp-optimized video in Site 2 (second independent Local site!)
+        local_opt = os.path.join(sub_dir_2, "local_preopt.mp4")
         subprocess.run(
             [
                 "ffmpeg",
@@ -948,6 +1052,16 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             check=True,
         )
 
+        # 3. Create an untouched source clip + a different disk file of the exact same byte size to verify 4 KB head SHA-256 guard
+        crosswired_src = os.path.join(self.tmpdir, "crosswired_src.mp4")
+        with open(local_raw, "rb") as rf, open(crosswired_src, "wb") as wf:
+            wf.write(rf.read())
+        wrong_disk_file = os.path.join(sub_dir_wrong, "local_raw.mp4")
+        raw_len = os.path.getsize(crosswired_src)
+        with open(wrong_disk_file, "wb") as fh:
+            fh.write(b"X" * raw_len)
+        wrong_disk_sha_before = WORKER.sha256_file(wrong_disk_file)
+
         local_settings = {
             "enabled": True,
             "max_width": 1920,
@@ -963,10 +1077,12 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             "poster_position_percent": 25,
         }
 
-        state_transcode = MockWordPressState(
+        state_local_1 = MockWordPressState(
             secret="f" * 64,
             mode="local",
-            uploads_dir=uploads_dir,
+            uploads_dir=uploads_dir_1,
+            site_id="siteid_alpha_111",
+            site_domain="skole1.example.no",
             job_spec={
                 "id": 401,
                 "attachment_id": 701,
@@ -976,10 +1092,12 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "settings": local_settings,
             },
         )
-        state_preopt = MockWordPressState(
+        state_local_2 = MockWordPressState(
             secret="1" * 64,
             mode="local",
-            uploads_dir=uploads_dir,
+            uploads_dir=uploads_dir_2,
+            site_id="siteid_beta_2222",
+            site_domain="skole2.example.no",
             job_spec={
                 "id": 402,
                 "attachment_id": 702,
@@ -994,10 +1112,12 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "settings": local_settings,
             },
         )
-        state_sec_local = MockWordPressState(
+        # Same site_id as state_local_1 (simulating two different URLs pointing to the exact same WordPress DB!)
+        state_dup_wp = MockWordPressState(
             secret="2" * 64,
-            mode="local",  # Secondary site trying to use Local Mode must be isolated/skipped
-            uploads_dir=uploads_dir,
+            mode="remote",
+            site_id="siteid_alpha_111",
+            site_domain="skole1.example.no",
             job_spec={
                 "id": 403,
                 "attachment_id": 703,
@@ -1007,13 +1127,32 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "settings": local_settings,
             },
         )
-        state_unmounted = MockWordPressState(
+        # Cross-wired mount: WP reports crosswired_src's head SHA-256, but container mounted uploads_dir_wrong (same size, different bytes)
+        state_crosswired = MockWordPressState(
             secret="3" * 64,
-            mode="local",  # Primary site in Local Mode without mounted /uploads must report uploads_mounted=False and skip
-            uploads_dir=None,
+            mode="local",
+            uploads_dir=uploads_dir_wrong,
+            site_id="siteid_cross_444",
+            site_domain="crosswired.example.no",
             job_spec={
                 "id": 404,
                 "attachment_id": 704,
+                "rel_path": "2026/12/local_raw.mp4",
+                "source_file": crosswired_src,
+                "output_dir": self.tmpdir,
+                "settings": local_settings,
+            },
+        )
+        # Configured local dir that is NOT mounted in container -> reports uploads_mounted=False and skips claim
+        state_unmounted = MockWordPressState(
+            secret="4" * 64,
+            mode="local",
+            uploads_dir=None,
+            site_id="siteid_unmnt_555",
+            site_domain="unmounted.example.no",
+            job_spec={
+                "id": 405,
+                "attachment_id": 705,
                 "rel_path": "2026/12/local_raw.mp4",
                 "source_file": local_raw,
                 "output_dir": self.tmpdir,
@@ -1021,56 +1160,71 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             },
         )
 
-        srv_t = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_transcode))
-        srv_p = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_preopt))
-        srv_s = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_sec_local))
+        srv_1 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_local_1))
+        srv_2 = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_local_2))
+        srv_d = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_dup_wp))
+        srv_c = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_crosswired))
         srv_u = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(state_unmounted))
-        threads = [
-            threading.Thread(target=srv_t.serve_forever, daemon=True),
-            threading.Thread(target=srv_p.serve_forever, daemon=True),
-            threading.Thread(target=srv_s.serve_forever, daemon=True),
-            threading.Thread(target=srv_u.serve_forever, daemon=True),
-        ]
-        for t in threads:
-            t.start()
+        for srv in (srv_1, srv_2, srv_d, srv_c, srv_u):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
 
         try:
+            for k in list(os.environ.keys()):
+                if k.startswith("WP_"):
+                    del os.environ[k]
+            missing_uploads = os.path.join(self.tmpdir, "does-not-exist-uploads")
             os.environ["ALLOW_INSECURE_HTTP"] = "true"
             os.environ["ENABLE_VAAPI"] = "false"
+            os.environ["WP_SITE_1_URL"] = f"http://127.0.0.1:{srv_1.server_port}"
+            os.environ["WP_SITE_1_SECRET"] = state_local_1.secret
+            os.environ["WP_SITE_1_UPLOADS_DIR"] = uploads_dir_1
+            os.environ["WP_SITE_2_URL"] = f"http://127.0.0.1:{srv_2.server_port}"
+            os.environ["WP_SITE_2_SECRET"] = state_local_2.secret
+            os.environ["WP_SITE_2_UPLOADS_DIR"] = uploads_dir_2
+            os.environ["WP_SITE_3_URL"] = f"http://127.0.0.1:{srv_d.server_port}"
+            os.environ["WP_SITE_3_SECRET"] = state_dup_wp.secret
+            os.environ["WP_SITE_4_URL"] = f"http://127.0.0.1:{srv_c.server_port}"
+            os.environ["WP_SITE_4_SECRET"] = state_crosswired.secret
+            os.environ["WP_SITE_4_UPLOADS_DIR"] = uploads_dir_wrong
+            os.environ["WP_SITE_5_URL"] = f"http://127.0.0.1:{srv_u.server_port}"
+            os.environ["WP_SITE_5_SECRET"] = state_unmounted.secret
+            os.environ["WP_SITE_5_UPLOADS_DIR"] = missing_uploads
 
-            sites = [
-                {"name": "primary", "url": f"http://127.0.0.1:{srv_t.server_port}", "secret": state_transcode.secret, "is_primary": True},
-                {"name": "local-preopt", "url": f"http://127.0.0.1:{srv_p.server_port}", "secret": state_preopt.secret, "is_primary": True},
-                {"name": "site-1", "url": f"http://127.0.0.1:{srv_s.server_port}", "secret": state_sec_local.secret, "is_primary": False},
-            ]
+            sites = WORKER.load_sites_from_env()
             work_dir = os.path.join(self.tmpdir, "work-local")
             os.makedirs(work_dir, exist_ok=True)
 
-            cycle_state = {}
+            cycle_state = {"all_sites": sites}
             ran = WORKER.run_poll_cycle(
                 sites,
                 "local-ci-worker",
                 int(time.time()),
                 work_dir,
                 WATCH_SCRIPT_PATH,
-                uploads_dir=uploads_dir,
                 cycle_state=cycle_state,
             )
             self.assertTrue(ran)
             self.assertTrue(cycle_state.get("has_local"))
 
-            # Verify Case 1: Local transcode completed in-place with 0 HTTP downloads and 0 chunk uploads
-            self.assertIsNone(state_transcode.failed)
-            self.assertIsNotNone(state_transcode.completed)
-            self.assertEqual(state_transcode.completed["status"], "transcoded")
-            self.assertTrue(state_transcode.completed["local_files"])
-            self.assertEqual(state_transcode.completed["chunk_total"], 0)
-            self.assertEqual(state_transcode.completed["poster_base64"], "")
-            self.assertEqual(state_transcode.completed["poster_rel_path"], "2026/12/local_raw-poster.jpg")
-            self.assertEqual(state_transcode.download_requests, 0)
-            self.assertEqual(len(state_transcode.chunks), 0)
-            self.assertTrue(state_transcode.heartbeats[0].get("uploads_mounted"))
-            self.assertTrue(os.path.isfile(os.path.join(sub_dir, "local_raw-poster.jpg")))
+            # Dynamic domain labels pulled from WordPress home_url() (with disambiguation for duplicate domain)
+            self.assertEqual(sites[1]["name"], "skole2.example.no")
+            self.assertEqual(sites[3]["name"], "crosswired.example.no")
+            self.assertEqual(sites[4]["name"], "unmounted.example.no")
+            self.assertTrue(sites[0]["name"].startswith("skole1.example.no"))
+
+            # Verify Case 1 (Site 1 Local): transcoded in-place with 0 HTTP transfers
+            self.assertIsNone(state_local_1.failed)
+            self.assertIsNotNone(state_local_1.completed)
+            self.assertEqual(state_local_1.completed["status"], "transcoded")
+            self.assertTrue(state_local_1.completed["local_files"])
+            self.assertEqual(state_local_1.completed["chunk_total"], 0)
+            self.assertEqual(state_local_1.completed["poster_base64"], "")
+            self.assertEqual(state_local_1.completed["poster_rel_path"], "2026/12/local_raw-poster.jpg")
+            self.assertEqual(state_local_1.download_requests, 0)
+            self.assertEqual(len(state_local_1.chunks), 0)
+            self.assertTrue(state_local_1.heartbeats[0].get("uploads_mounted"))
+            self.assertEqual(state_local_1.heartbeats[0].get("uploads_dir"), os.path.normpath(uploads_dir_1))
+            self.assertTrue(os.path.isfile(os.path.join(sub_dir_1, "local_raw-poster.jpg")))
 
             probe_json = subprocess.check_output(
                 ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", local_raw],
@@ -1082,58 +1236,49 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             self.assertEqual(a_stream["sample_rate"], "48000")
             self.assertEqual(probe["format"]["tags"].get("comment"), "wp-optimized")
 
-            # Verify Case 2: Local already_optimized shortcut extracted poster directly on disk with 0 HTTP transfer
-            self.assertIsNone(state_preopt.failed)
-            self.assertIsNotNone(state_preopt.completed)
-            self.assertEqual(state_preopt.completed["status"], "fast_path")
-            self.assertTrue(state_preopt.completed["local_files"])
-            self.assertEqual(state_preopt.completed["poster_rel_path"], "2026/12/local_preopt-poster.jpg")
-            self.assertEqual(state_preopt.completed["poster_base64"], "")
-            self.assertEqual(state_preopt.download_requests, 0)
-            self.assertEqual(len(state_preopt.chunks), 0)
-            self.assertTrue(os.path.isfile(os.path.join(sub_dir, "local_preopt-poster.jpg")))
+            # Verify Case 2 (Site 2 SECOND Local site in same container): fast-path poster extracted in uploads_dir_2
+            self.assertIsNone(state_local_2.failed)
+            self.assertIsNotNone(state_local_2.completed)
+            self.assertEqual(state_local_2.completed["status"], "fast_path")
+            self.assertTrue(state_local_2.completed["local_files"])
+            self.assertEqual(state_local_2.completed["poster_rel_path"], "2026/12/local_preopt-poster.jpg")
+            self.assertEqual(state_local_2.completed["poster_base64"], "")
+            self.assertEqual(state_local_2.download_requests, 0)
+            self.assertEqual(len(state_local_2.chunks), 0)
+            self.assertTrue(state_local_2.heartbeats[0].get("uploads_mounted"))
+            self.assertEqual(state_local_2.heartbeats[0].get("uploads_dir"), os.path.normpath(uploads_dir_2))
+            self.assertTrue(os.path.isfile(os.path.join(sub_dir_2, "local_preopt-poster.jpg")))
 
-            # Verify Case 3: Secondary site in Local Mode reports uploads_mounted=False and skips claiming
-            self.assertEqual(len(state_sec_local.heartbeats), 1)
-            self.assertIs(state_sec_local.heartbeats[0].get("uploads_mounted"), False)
-            self.assertFalse(state_sec_local.claimed)
-            self.assertIsNone(state_sec_local.completed)
+            # Verify Case 3 (Site 3 duplicate WP site_id): skipped claiming
+            self.assertFalse(state_dup_wp.claimed)
+            self.assertIsNone(state_dup_wp.completed)
+            self.assertIn("site-3", cycle_state.get("duplicate_sites", {}))
 
-            # Verify Case 4: Primary site in Local Mode with unmounted uploads_dir reports uploads_mounted=False and skips claiming
-            missing_uploads = os.path.join(self.tmpdir, "does-not-exist-uploads")
-            unmounted_cycle = {}
-            ran_unmounted = WORKER.run_poll_cycle(
-                [{"name": "primary", "url": f"http://127.0.0.1:{srv_u.server_port}", "secret": state_unmounted.secret, "is_primary": True}],
-                "local-ci-worker",
-                int(time.time()),
-                work_dir,
-                WATCH_SCRIPT_PATH,
-                uploads_dir=missing_uploads,
-                cycle_state=unmounted_cycle,
-            )
-            self.assertFalse(ran_unmounted)
-            self.assertFalse(unmounted_cycle.get("has_local"))
+            # Verify Case 4 (Site 4 cross-wired UPLOADS_DIR): failed cleanly BEFORE touching wrong_disk_file
+            self.assertIsNone(state_crosswired.completed)
+            self.assertIsNotNone(state_crosswired.failed)
+            self.assertIn("content mismatch", state_crosswired.failed.get("error", ""))
+            self.assertEqual(WORKER.sha256_file(wrong_disk_file), wrong_disk_sha_before)
+
+            # Verify Case 5 (Site 5 unmounted local UPLOADS_DIR): reported uploads_mounted=False and skipped claim
             self.assertEqual(len(state_unmounted.heartbeats), 1)
+            self.assertEqual(state_unmounted.heartbeats[0].get("mode"), "local")
             self.assertIs(state_unmounted.heartbeats[0].get("uploads_mounted"), False)
             self.assertFalse(state_unmounted.claimed)
 
-            # Verify ZERO .svopt or hidden state files were created anywhere in uploads_dir
-            for root, dirs, files in os.walk(uploads_dir):
-                for name in dirs + files:
-                    self.assertFalse(name.startswith("."), f"Unexpected hidden file/dir in uploads: {os.path.join(root, name)}")
-                    self.assertNotIn("svopt", name.lower(), f"Unexpected svopt artifact in uploads: {os.path.join(root, name)}")
+            # Verify ZERO .svopt or hidden state files were created in either local uploads directory
+            for udir in (uploads_dir_1, uploads_dir_2):
+                for root, dirs, files in os.walk(udir):
+                    for name in dirs + files:
+                        self.assertFalse(name.startswith("."), f"Unexpected hidden file/dir in uploads: {os.path.join(root, name)}")
+                        self.assertNotIn("svopt", name.lower(), f"Unexpected svopt artifact in uploads: {os.path.join(root, name)}")
 
             # Verify ephemeral work_dir scratch directories were cleaned up
             self.assertEqual(os.listdir(work_dir), [])
         finally:
-            srv_t.shutdown()
-            srv_t.server_close()
-            srv_p.shutdown()
-            srv_p.server_close()
-            srv_s.shutdown()
-            srv_s.server_close()
-            srv_u.shutdown()
-            srv_u.server_close()
+            for srv in (srv_1, srv_2, srv_d, srv_c, srv_u):
+                srv.shutdown()
+                srv.server_close()
 
     def test_bidirectional_version_compatibility_warnings_and_claim_blocking(self):
         # 1. Pure helper checks for all combinations
@@ -1207,8 +1352,8 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             os.makedirs(work_dir, exist_ok=True)
 
             sites = [
-                {"name": "site-worker-old", "url": f"http://127.0.0.1:{srv_wo.server_port}", "secret": state_worker_old.secret, "is_primary": True},
-                {"name": "site-plugin-old", "url": f"http://127.0.0.1:{srv_po.server_port}", "secret": state_plugin_old.secret, "is_primary": False},
+                {"key": "site-worker-old", "name": "site-worker-old", "url": f"http://127.0.0.1:{srv_wo.server_port}", "secret": state_worker_old.secret, "configured_mode": "remote"},
+                {"key": "site-plugin-old", "name": "site-plugin-old", "url": f"http://127.0.0.1:{srv_po.server_port}", "secret": state_plugin_old.secret, "configured_mode": "remote"},
             ]
             cycle_state = {}
             ran = WORKER.run_poll_cycle(

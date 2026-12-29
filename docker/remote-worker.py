@@ -33,8 +33,8 @@ LOCAL_POLL_IDLE_INTERVAL = 5
 DEFAULT_JOB_HEARTBEAT_SEC = 30
 DEFAULT_CHUNK_BYTES = 5 * 1024 * 1024
 DEFAULT_MAX_DOWNLOAD_BYTES = 10 * 1024 * 1024 * 1024  # 10 GB hard safety ceiling
-USER_AGENT = "SidecarVideoOptimizerWorker/3.0"
-MIN_PLUGIN_VERSION = "3.0.0"
+USER_AGENT = "SidecarVideoOptimizerWorker/4.0"
+MIN_PLUGIN_VERSION = "4.0.0"
 VERSION_WARN_REPEAT_SEC = 300
 
 STOP_EVENT = threading.Event()
@@ -242,53 +242,175 @@ def normalize_site_url(raw_url, allow_insecure_http=False):
     return url
 
 
+def sanitize_site_label(raw_domain):
+    """Sanitize WordPress's reported site domain for safe single-line logging."""
+    text = str(raw_domain or "").strip()
+    if not text:
+        return ""
+    text = re.sub(r"^https?://", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"[^A-Za-z0-9._:/-]+", "", text).strip("/")
+    return text[:80]
+
+
+def refresh_site_labels(sites):
+    """Update each site's display label from WordPress's reported site_domain (fallback: site-N)."""
+    counts = {}
+    for site in sites:
+        dom = sanitize_site_label(site.get("raw_domain", ""))
+        if dom:
+            counts[dom] = counts.get(dom, 0) + 1
+    for pos, site in enumerate(sites, start=1):
+        idx = site.get("index", pos)
+        fallback = site.get("key") or f"site-{idx}"
+        dom = sanitize_site_label(site.get("raw_domain", ""))
+        if not dom:
+            if not site.get("name"):
+                site["name"] = fallback
+        elif counts.get(dom, 0) > 1:
+            site["name"] = f"{dom}#{idx}"
+        else:
+            site["name"] = dom
+
+
+def validate_local_uploads_dirs(sites):
+    """Ensure no two Local connections share, overlap, symlink, or bind-mount the same uploads directory."""
+    local_entries = []
+    for pos, site in enumerate(sites, start=1):
+        uploads_dir = str(site.get("uploads_dir") or "").strip()
+        site_mode = site.get("configured_mode")
+        if site_mode is None:
+            site_mode = "local" if uploads_dir else "remote"
+        if site_mode != "local" or not uploads_dir:
+            continue
+        norm_path = os.path.normpath(uploads_dir)
+        if not norm_path.startswith("/") or norm_path == "/":
+            raise ValueError(
+                f"Invalid local uploads directory '{uploads_dir}' for {site.get('key', f'site-{pos}')}: must be a non-root absolute path."
+            )
+        exists = os.path.exists(norm_path)
+        real_path = os.path.realpath(norm_path) if exists else ""
+        stat_id = None
+        if exists:
+            try:
+                st = os.stat(norm_path)
+                if st.st_ino > 0:
+                    stat_id = (st.st_dev, st.st_ino)
+            except OSError:
+                stat_id = None
+        local_entries.append((site, norm_path, real_path, stat_id))
+
+    for i in range(len(local_entries)):
+        site_a, norm_a, real_a, stat_a = local_entries[i]
+        label_a = f"WP_SITE_{site_a.get('index', i + 1)}_UPLOADS_DIR"
+        for j in range(i + 1, len(local_entries)):
+            site_b, norm_b, real_b, stat_b = local_entries[j]
+            label_b = f"WP_SITE_{site_b.get('index', j + 1)}_UPLOADS_DIR"
+
+            if norm_a == norm_b or os.path.commonpath([norm_a, norm_b]) in (norm_a, norm_b):
+                raise ValueError(
+                    f"{label_a} ({norm_a}) and {label_b} ({norm_b}) point to the same or overlapping directory. "
+                    f"Each Local WordPress site must mount its own distinct wp-content/uploads folder."
+                )
+
+            if real_a and real_b:
+                if real_a == real_b or os.path.commonpath([real_a, real_b]) in (real_a, real_b):
+                    raise ValueError(
+                        f"{label_a} ({norm_a} -> {real_a}) and {label_b} ({norm_b} -> {real_b}) resolve to the same or overlapping directory. "
+                        f"Each Local WordPress site must mount its own distinct wp-content/uploads folder."
+                    )
+
+            if stat_a is not None and stat_b is not None and stat_a == stat_b:
+                raise ValueError(
+                    f"{label_a} ({norm_a}) and {label_b} ({norm_b}) point to the exact same directory on disk (same device/inode). "
+                    f"Each Local WordPress site must mount its own distinct wp-content/uploads folder."
+                )
+
+
 def load_sites_from_env(allow_insecure_http=None):
-    """Load single-site (WP_URL/WP_SECRET) and multi-site (WP_SITE_N_URL/WP_SITE_N_SECRET) configs."""
+    """Load numbered WP_SITE_<N>_* configs (Local when WP_SITE_<N>_UPLOADS_DIR is set, Remote otherwise)."""
     if allow_insecure_http is None:
         allow_insecure_http = parse_bool(os.environ.get("ALLOW_INSECURE_HTTP"), False)
 
+    legacy_present = [
+        k for k in ("WP_URL", "WP_SECRET", "WP_SECRET_FILE") if os.environ.get(k, "").strip()
+    ]
+    if legacy_present:
+        raise ValueError(
+            "WP_URL / WP_SECRET were removed in v4.0.0. Configure numbered sites instead: "
+            "WP_SITE_1_URL + WP_SITE_1_SECRET (and optional WP_SITE_1_UPLOADS_DIR=/uploads/site1 for Local connections)."
+        )
+
+    site_pattern = re.compile(r"^WP_SITE_(\d+)_(URL|SECRET|SECRET_FILE|UPLOADS_DIR)$")
+    indices = set()
+    for key, val in os.environ.items():
+        match = site_pattern.match(key)
+        if not match:
+            continue
+        if not str(val or "").strip():
+            continue
+        idx = int(match.group(1))
+        if idx <= 0:
+            raise ValueError(f"Invalid site index in {key}: site numbering must start at 1 (WP_SITE_1_*).")
+        indices.add(idx)
+
     sites = []
-    seen_urls = set()
+    seen_urls = {}
 
-    primary_url = os.environ.get("WP_URL", "").strip()
-    primary_secret = read_secret_value("WP_SECRET", "WP_SECRET_FILE")
-    if primary_url or primary_secret:
-        if not primary_url or not primary_secret:
-            raise ValueError("Both WP_URL and WP_SECRET (or WP_SECRET_FILE) must be set together.")
-        norm_url = normalize_site_url(primary_url, allow_insecure_http=allow_insecure_http)
-        sites.append({"name": "primary", "url": norm_url, "secret": primary_secret, "is_primary": True})
-        seen_urls.add(norm_url)
-
-    numbered = {}
-    url_pattern = re.compile(r"^WP_SITE_(\d+)_URL$")
-    for key in os.environ:
-        match = url_pattern.match(key)
-        if match:
-            idx = int(match.group(1))
-            numbered[idx] = key
-
-    for idx in sorted(numbered):
+    for idx in sorted(indices):
         url_key = f"WP_SITE_{idx}_URL"
         sec_key = f"WP_SITE_{idx}_SECRET"
         sec_file_key = f"WP_SITE_{idx}_SECRET_FILE"
+        uploads_key = f"WP_SITE_{idx}_UPLOADS_DIR"
+
         site_url = os.environ.get(url_key, "").strip()
-        site_secret = read_secret_value(sec_key, sec_file_key)
         if not site_url:
-            continue
+            raise ValueError(f"{url_key} is required when other WP_SITE_{idx}_* variables are set.")
+
+        site_secret = read_secret_value(sec_key, sec_file_key)
         if not site_secret:
             raise ValueError(f"{sec_key} (or {sec_file_key}) is required for {url_key}.")
+
         norm_url = normalize_site_url(site_url, allow_insecure_http=allow_insecure_http)
         if norm_url in seen_urls:
-            log_msg("WARN", f"Duplicate site URL ignored for {url_key}: {norm_url}")
-            continue
-        sites.append({"name": f"site-{idx}", "url": norm_url, "secret": site_secret, "is_primary": False})
-        seen_urls.add(norm_url)
+            raise ValueError(
+                f"Duplicate WordPress URL configured in {url_key} and {seen_urls[norm_url]}: {norm_url}"
+            )
+        seen_urls[norm_url] = url_key
+
+        raw_uploads = os.environ.get(uploads_key, "").strip()
+        if raw_uploads:
+            norm_uploads = os.path.normpath(raw_uploads)
+            if not norm_uploads.startswith("/") or norm_uploads == "/":
+                raise ValueError(
+                    f"{uploads_key}='{raw_uploads}' must be a non-root absolute path inside the container (e.g. /uploads/site{idx})."
+                )
+            configured_mode = "local"
+            uploads_dir = norm_uploads
+        else:
+            configured_mode = "remote"
+            uploads_dir = ""
+
+        sites.append(
+            {
+                "index": idx,
+                "key": f"site-{idx}",
+                "name": f"site-{idx}",
+                "raw_domain": "",
+                "site_id": "",
+                "url": norm_url,
+                "secret": site_secret,
+                "configured_mode": configured_mode,
+                "uploads_dir": uploads_dir,
+            }
+        )
 
     if not sites:
         raise ValueError(
-            "No WordPress sites configured. Set WP_URL + WP_SECRET or WP_SITE_1_URL + WP_SITE_1_SECRET."
+            "No WordPress sites configured. Set WP_SITE_1_URL + WP_SITE_1_SECRET "
+            "(and optional WP_SITE_1_UPLOADS_DIR=/uploads/site1 for Local connections)."
         )
 
+    validate_local_uploads_dirs(sites)
     return sites
 
 
@@ -567,6 +689,13 @@ def sha256_file(path):
                 break
             digest.update(buf)
     return digest.hexdigest()
+
+
+def compute_head_sha256(path, max_bytes=4096):
+    """Compute SHA-256 of the first max_bytes of a file to verify local file identity."""
+    with open(path, "rb") as fh:
+        data = fh.read(max_bytes)
+    return hashlib.sha256(data).hexdigest()
 
 
 def run_job_heartbeat(site, job_id, status_file, worker_id, stop_flag):
@@ -962,8 +1091,8 @@ def extract_poster_local(input_abs, poster_abs, duration, poster_percent, timeou
                 pass
 
 
-def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode="remote", uploads_dir=DEFAULT_UPLOADS_DIR):
-    """Process one claimed job in either Local Mode (direct /uploads I/O) or Remote Mode (HTTP transfer)."""
+def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode="remote", uploads_dir=""):
+    """Process one claimed job in either Local Mode (direct mounted uploads I/O) or Remote Mode (HTTP transfer)."""
     job_id = int(job["id"])
     is_local = worker_mode == "local"
     site_tag = hashlib.sha256(site["url"].encode("utf-8")).hexdigest()[:8]
@@ -979,6 +1108,8 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
 
     try:
         rel_path = str(job["rel_path"]).lstrip("/")
+        if is_local and not is_uploads_mounted(uploads_dir):
+            raise RuntimeError(f"Local uploads directory is not mounted: {uploads_dir}")
         uploads_root = os.path.realpath(uploads_dir) if is_local else scratch_dir
         local_input = safe_join_under(uploads_root, rel_path)
         download_route = f"{REST_NAMESPACE}/worker/jobs/{job_id}/download"
@@ -986,8 +1117,25 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
         already_optimized = bool(job.get("already_optimized"))
         generate_poster = bool(site_settings.get("generate_poster", True))
 
-        if is_local and not os.path.isfile(local_input):
-            raise RuntimeError(f"Local video file not found in mounted uploads directory: {rel_path}")
+        if is_local:
+            if not os.path.isfile(local_input):
+                idx_hint = site.get("index", "N")
+                raise RuntimeError(
+                    f"Local video file '{rel_path}' not found in {uploads_dir} — verify that WP_SITE_{idx_hint}_UPLOADS_DIR mounts this WordPress site's wp-content/uploads folder."
+                )
+            expected_size = int(job.get("filesize") or 0)
+            actual_size = os.path.getsize(local_input)
+            if expected_size > 0 and actual_size != expected_size:
+                raise RuntimeError(
+                    f"Local file size mismatch for '{rel_path}' in {uploads_dir} (expected {expected_size} bytes, found {actual_size}) — mounted directory does not match this WordPress site's uploads folder."
+                )
+            expected_head_sha = str(job.get("source_head_sha256") or "").strip().lower()
+            if re.match(r"^[a-f0-9]{64}$", expected_head_sha):
+                actual_head_sha = compute_head_sha256(local_input, 4096)
+                if not hmac.compare_digest(expected_head_sha, actual_head_sha):
+                    raise RuntimeError(
+                        f"Local file content mismatch for '{rel_path}' in {uploads_dir} — mounted directory does not match this WordPress site's uploads folder."
+                    )
 
         if already_optimized:
             skip_reason = str(job.get("skip_reason") or "wp_optimized_tag")
@@ -1196,24 +1344,45 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads_dir=DEFAULT_UPLOADS_DIR, cycle_state=None):
-    """Heartbeat all sites, follow each site's WordPress-configured mode, and claim/process at most one job per site pass."""
+def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, cycle_state=None):
+    """Heartbeat due sites, detect duplicate sites/mounts, and claim/process at most one job per site pass."""
     processed_any = False
     has_local_site = False
-    uploads_mounted = is_uploads_mounted(uploads_dir)
     hw = detect_hw_accel()
     vaapi_device = os.environ.get("VAAPI_DEVICE", "/dev/dri/renderD128")
     cpu_cores = os.environ.get("CPU_CORES", "") or "all"
     worker_version = get_worker_version()
-    version_warnings = cycle_state.setdefault("version_warnings", {}) if isinstance(cycle_state, dict) else {}
-    version_mismatches = {}
 
-    for site in sites:
+    state = cycle_state if isinstance(cycle_state, dict) else {}
+    all_sites = state.get("all_sites") or sites
+    version_warnings = state.setdefault("version_warnings", {})
+    dup_warnings = state.setdefault("dup_warnings", {})
+    unmounted_warnings = state.setdefault("unmounted_warnings", {})
+    site_ids = state.setdefault("site_ids", {})
+    duplicate_sites = state.setdefault("duplicate_sites", {})
+    version_mismatches = {}
+    ran_sites = set()
+
+    try:
+        validate_local_uploads_dirs(all_sites)
+    except ValueError as exc:
+        log_msg("ERROR", str(exc))
+        state["ran_sites"] = ran_sites
+        return False
+
+    for pos, site in enumerate(sites, start=1):
         if STOP_EVENT.is_set():
             break
 
-        is_primary = bool(site.get("is_primary", True))
-        site_uploads_mounted = uploads_mounted if is_primary else False
+        site_key = site.get("key") or site.get("name") or f"site-{site.get('index', pos)}"
+        site.setdefault("key", site_key)
+        site.setdefault("name", site_key)
+        site_uploads_dir = str(site.get("uploads_dir") or "").strip()
+        site_mode = site.get("configured_mode")
+        if site_mode not in ("local", "remote"):
+            site_mode = "local" if site_uploads_dir else "remote"
+
+        site_uploads_mounted = is_uploads_mounted(site_uploads_dir) if site_mode == "local" else None
 
         try:
             hb = request_json(
@@ -1224,7 +1393,9 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
                     "worker_id": worker_id,
                     "worker_version": worker_version,
                     "min_plugin_version": MIN_PLUGIN_VERSION,
+                    "mode": site_mode,
                     "uploads_mounted": site_uploads_mounted,
+                    "uploads_dir": site_uploads_dir,
                     "state": "idle",
                     "vaapi_available": hw["vaapi_available"],
                     "vaapi_vendor": hw["vaapi_vendor"],
@@ -1241,6 +1412,37 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
             log_msg("WARN", f"[{site['name']}] Heartbeat failed: {exc}")
             continue
 
+        reported_domain = sanitize_site_label(hb.get("site_domain") or "")
+        if reported_domain:
+            site["raw_domain"] = reported_domain
+            refresh_site_labels(all_sites)
+
+        hb_site_id = str(hb.get("site_id") or "").strip()
+        if hb_site_id:
+            prev_id = site.get("site_id") or ""
+            if prev_id and prev_id != hb_site_id and site_ids.get(prev_id, {}).get("key") == site_key:
+                site_ids.pop(prev_id, None)
+            site["site_id"] = hb_site_id
+
+            existing_owner = site_ids.get(hb_site_id)
+            if existing_owner and existing_owner.get("key") != site_key:
+                duplicate_sites[site_key] = hb_site_id
+                now_ts = time.time()
+                prev_warn = dup_warnings.get(site_key)
+                if not prev_warn or prev_warn[0] != hb_site_id or (now_ts - prev_warn[1]) >= VERSION_WARN_REPEAT_SEC:
+                    log_msg(
+                        "ERROR",
+                        f"[{site['name']}] Duplicate WordPress installation detected: {site_key} ({site['url']}) and "
+                        f"{existing_owner['key']} ({existing_owner['url']}) share site_id={hb_site_id}. "
+                        f"Remove the duplicate connection in Docker Compose; skipping job claim.",
+                    )
+                    dup_warnings[site_key] = (hb_site_id, now_ts)
+                continue
+
+            site_ids[hb_site_id] = {"key": site_key, "url": site["url"], "name": site["name"]}
+            duplicate_sites.pop(site_key, None)
+            dup_warnings.pop(site_key, None)
+
         mismatch_code, mismatch_msg = evaluate_version_compatibility(
             worker_version=worker_version,
             min_plugin_version=MIN_PLUGIN_VERSION,
@@ -1249,36 +1451,35 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
             server_mismatch=hb.get("version_mismatch") or "",
         )
         if mismatch_code:
-            version_mismatches[site["name"]] = mismatch_code
+            version_mismatches[site_key] = mismatch_code
             now_ts = time.time()
-            prev = version_warnings.get(site["name"])
+            prev = version_warnings.get(site_key)
             if not prev or prev[0] != mismatch_code or (now_ts - prev[1]) >= VERSION_WARN_REPEAT_SEC:
                 log_msg("WARN", f"[{site['name']}] {mismatch_msg}")
-                version_warnings[site["name"]] = (mismatch_code, now_ts)
+                version_warnings[site_key] = (mismatch_code, now_ts)
             continue
-        if site["name"] in version_warnings:
-            version_warnings.pop(site["name"], None)
+        if site_key in version_warnings:
+            version_warnings.pop(site_key, None)
             log_msg(
                 "INFO",
                 f"[{site['name']}] Version compatibility restored (worker={format_version_label(worker_version)}, plugin={format_version_label(hb.get('plugin_version') or '')})",
             )
 
-        raw_site_mode = str(hb.get("mode") or "remote").strip().lower()
-        site_mode = "local" if raw_site_mode == "local" else "remote"
-
         if site_mode == "local":
-            if not is_primary:
-                log_msg(
-                    "WARN",
-                    f"[{site['name']}] Secondary site is configured for Local Mode, but {uploads_dir} is reserved for the primary WP_URL site. Switch this site to Remote Mode; skipping job claim.",
-                )
+            if not site_uploads_mounted:
+                now_ts = time.time()
+                prev_um = unmounted_warnings.get(site_key)
+                if not prev_um or (now_ts - prev_um) >= VERSION_WARN_REPEAT_SEC:
+                    idx_hint = site.get("index", pos)
+                    log_msg(
+                        "WARN",
+                        f"[{site['name']}] Local uploads directory '{site_uploads_dir}' is configured via WP_SITE_{idx_hint}_UPLOADS_DIR, "
+                        f"but is not mounted in this container. Mount wp-content/uploads:{site_uploads_dir} "
+                        f"(or remove WP_SITE_{idx_hint}_UPLOADS_DIR to use Remote mode); skipping job claim.",
+                    )
+                    unmounted_warnings[site_key] = now_ts
                 continue
-            if not uploads_mounted:
-                log_msg(
-                    "WARN",
-                    f"[{site['name']}] WordPress is set to Local Mode, but {uploads_dir} is not mounted in this container. Mount wp-content/uploads:{uploads_dir} or switch WordPress to Remote Mode; skipping job claim.",
-                )
-                continue
+            unmounted_warnings.pop(site_key, None)
             has_local_site = True
 
         if not hb.get("enabled", True):
@@ -1309,6 +1510,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
         job = claim.get("job")
         if isinstance(job, dict) and job.get("id"):
             processed_any = True
+            ran_sites.add(site_key)
             process_single_job(
                 site,
                 job,
@@ -1316,12 +1518,13 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, uploads
                 work_dir,
                 watch_script,
                 worker_mode=site_mode,
-                uploads_dir=uploads_dir,
+                uploads_dir=site_uploads_dir,
             )
 
     if isinstance(cycle_state, dict):
         cycle_state["has_local"] = has_local_site
         cycle_state["version_mismatches"] = version_mismatches
+        cycle_state["ran_sites"] = ran_sites
 
     return processed_any
 
@@ -1337,9 +1540,6 @@ def handle_signal(signum, _frame):
 def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
-
-    uploads_dir = os.environ.get("UPLOADS_DIR", DEFAULT_UPLOADS_DIR)
-    uploads_mounted = is_uploads_mounted(uploads_dir)
 
     try:
         sites = load_sites_from_env()
@@ -1359,46 +1559,66 @@ def main():
         if entry.startswith("job-"):
             shutil.rmtree(os.path.join(work_dir, entry), ignore_errors=True)
 
-    if uploads_mounted:
-        cleanup_orphaned_local_tmp_files(uploads_dir)
+    for site in sites:
+        if site["configured_mode"] == "local" and is_uploads_mounted(site["uploads_dir"]):
+            cleanup_orphaned_local_tmp_files(site["uploads_dir"])
 
     hw = detect_hw_accel()
     worker_version = get_worker_version()
-    site_list = ", ".join(f"{s['name']}={s['url']}" for s in sites)
+    site_summaries = []
+    for s in sites:
+        if s["configured_mode"] == "local":
+            mounted = is_uploads_mounted(s["uploads_dir"])
+            site_summaries.append(f"{s['key']}={s['url']} [local:{s['uploads_dir']} mounted={mounted}]")
+        else:
+            site_summaries.append(f"{s['key']}={s['url']} [remote]")
     log_msg(
         "INFO",
-        f"Starting sidecar '{worker_id}' ({format_version_label(worker_version)}, min_plugin=v{MIN_PLUGIN_VERSION}) for {len(sites)} site(s) ({site_list}) uploads_mounted={uploads_mounted} HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
+        f"Starting sidecar '{worker_id}' ({format_version_label(worker_version)}, min_plugin=v{MIN_PLUGIN_VERSION}) for {len(sites)} site(s) ({', '.join(site_summaries)}) HW={hw['hw_accel_label']} VAAPI={hw['vaapi_available']} NVENC={hw['nvenc_available']}",
     )
 
-    last_active_at = 0.0
-    cycle_state = {"has_local": uploads_mounted}
+    last_active_at = {s["key"]: 0.0 for s in sites}
+    next_poll_at = {s["key"]: 0.0 for s in sites}
+    cycle_state = {"all_sites": sites}
+
     while not STOP_EVENT.is_set():
-        ran_job = run_poll_cycle(
-            sites,
-            worker_id,
-            started_at,
-            work_dir,
-            watch_script,
-            uploads_dir=uploads_dir,
-            cycle_state=cycle_state,
-        )
-        if STOP_EVENT.is_set():
-            break
-
         now = time.time()
-        if ran_job:
-            last_active_at = now
-            # Check immediately if another job is already queued
-            continue
+        due_sites = [s for s in sites if now >= next_poll_at[s["key"]]]
+        if due_sites:
+            run_poll_cycle(
+                due_sites,
+                worker_id,
+                started_at,
+                work_dir,
+                watch_script,
+                cycle_state=cycle_state,
+            )
+            if STOP_EVENT.is_set():
+                break
 
-        has_local = bool(cycle_state.get("has_local"))
-        poll_active = LOCAL_POLL_INTERVAL if has_local else DEFAULT_POLL_INTERVAL
-        poll_idle = LOCAL_POLL_IDLE_INTERVAL if has_local else DEFAULT_POLL_IDLE_INTERVAL
-        delay = poll_active if (last_active_at > 0 and (now - last_active_at) < 300) else poll_idle
-        STOP_EVENT.wait(delay)
+            after = time.time()
+            ran_sites = cycle_state.get("ran_sites", set())
+            for s in due_sites:
+                key = s["key"]
+                if key in ran_sites:
+                    last_active_at[key] = after
+                    next_poll_at[key] = 0.0
+                else:
+                    is_local = s["configured_mode"] == "local"
+                    poll_active = LOCAL_POLL_INTERVAL if is_local else DEFAULT_POLL_INTERVAL
+                    poll_idle = LOCAL_POLL_IDLE_INTERVAL if is_local else DEFAULT_POLL_IDLE_INTERVAL
+                    delay = poll_active if (last_active_at[key] > 0 and (after - last_active_at[key]) < 300) else poll_idle
+                    next_poll_at[key] = after + delay
+
+        soonest = min(next_poll_at.values()) if next_poll_at else (time.time() + DEFAULT_POLL_IDLE_INTERVAL)
+        wait_sec = max(0.0, soonest - time.time())
+        if wait_sec > 0:
+            STOP_EVENT.wait(wait_sec)
 
     for site in sites:
-        is_primary = bool(site.get("is_primary", True))
+        site_mode = site["configured_mode"]
+        site_uploads_dir = site["uploads_dir"]
+        site_uploads_mounted = is_uploads_mounted(site_uploads_dir) if site_mode == "local" else None
         try:
             request_json(
                 site,
@@ -1408,7 +1628,9 @@ def main():
                     "worker_id": worker_id,
                     "worker_version": worker_version,
                     "min_plugin_version": MIN_PLUGIN_VERSION,
-                    "uploads_mounted": uploads_mounted if is_primary else False,
+                    "mode": site_mode,
+                    "uploads_mounted": site_uploads_mounted,
+                    "uploads_dir": site_uploads_dir,
                     "state": "stopped",
                 },
                 worker_id=worker_id,

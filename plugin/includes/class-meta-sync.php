@@ -988,13 +988,11 @@ class SVOPT_Meta_Sync {
 	 * @return array<string, mixed>
 	 */
 	public function get_sidecar_status() {
-		$settings = svopt_get_settings();
-		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-
 		$result = array(
-			'mode'                      => $mode,
+			'mode'                      => '',
 			'uploads_mounted'           => null,
 			'uploads_missing'           => false,
+			'worker_uploads_dir'        => '',
 			'online'                    => false,
 			'state'                     => 'offline',
 			'worker_id'                 => '',
@@ -1033,6 +1031,10 @@ class SVOPT_Meta_Sync {
 		$uploads_mounted = array_key_exists( 'uploads_mounted', $data ) && null !== $data['uploads_mounted']
 			? (bool) $data['uploads_mounted']
 			: null;
+		$raw_mode        = isset( $data['mode'] ) ? sanitize_key( (string) $data['mode'] ) : '';
+		$mode            = in_array( $raw_mode, array( 'local', 'remote' ), true )
+			? $raw_mode
+			: ( true === $uploads_mounted ? 'local' : 'remote' );
 		$worker_version  = isset( $data['worker_version'] ) ? svopt_sanitize_version_string( $data['worker_version'] ) : '';
 		$worker_min_plg  = isset( $data['worker_min_plugin_version'] ) ? svopt_sanitize_version_string( $data['worker_min_plugin_version'] ) : '';
 		$compat          = $online
@@ -1043,10 +1045,12 @@ class SVOPT_Meta_Sync {
 				'message'    => '',
 			);
 
+		$result['mode']                      = $mode;
 		$result['online']                    = $online;
 		$result['state']                     = $online ? $raw_state : 'offline';
 		$result['uploads_mounted']           = $uploads_mounted;
 		$result['uploads_missing']           = ( $online && 'local' === $mode && false === $uploads_mounted );
+		$result['worker_uploads_dir']        = isset( $data['worker_uploads_dir'] ) ? sanitize_text_field( (string) $data['worker_uploads_dir'] ) : '';
 		$result['worker_id']                 = isset( $data['worker_id'] ) ? sanitize_text_field( (string) $data['worker_id'] ) : '';
 		$result['worker_version']            = $worker_version;
 		$result['worker_min_plugin_version'] = $worker_min_plg;
@@ -1399,7 +1403,6 @@ class SVOPT_Meta_Sync {
 		update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
 		update_post_meta( $attachment_id, '_svopt_opt_queued_at', (string) time() );
 
-		$mode   = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
 		$job_id = $this->job_queue ? $this->job_queue->enqueue_attachment( $attachment_id, $rel_path, true ) : 0;
 		if ( $job_id <= 0 ) {
 			return new WP_Error(
@@ -1418,7 +1421,7 @@ class SVOPT_Meta_Sync {
 			'ok'             => true,
 			'id'             => $attachment_id,
 			'status'         => 'pending',
-			'mode'           => $mode,
+			'mode'           => (string) ( $sidecar['mode'] ?? '' ),
 			'sidecar_online' => ! empty( $sidecar['online'] ),
 			'ext'            => $ext,
 		);

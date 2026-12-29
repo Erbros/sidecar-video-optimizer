@@ -180,8 +180,7 @@ class SVOPT_Editor_Sync {
 			? '+' . size_format( abs( $net_saved ), 1 )
 			: size_format( $net_saved, 1 );
 
-		$settings = svopt_get_settings();
-		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$mode = (string) ( $sidecar['mode'] ?? '' );
 
 		return rest_ensure_response(
 			array(

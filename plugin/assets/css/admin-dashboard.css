@@ -587,3 +587,123 @@
 	font-size: 12px;
 	color: #646970;
 }
+
+.svopt-advanced-details {
+	margin: 22px 0 8px;
+	background: #fff;
+	border: 1px solid #c3c4c7;
+	border-radius: 4px;
+	box-sizing: border-box;
+}
+
+.svopt-advanced-summary {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	flex-wrap: wrap;
+	gap: 10px;
+	padding: 13px 16px;
+	cursor: pointer;
+	list-style: none;
+	user-select: none;
+	border-radius: 4px;
+}
+
+.svopt-advanced-summary::-webkit-details-marker {
+	display: none;
+}
+
+.svopt-advanced-summary:hover {
+	background: #f6f7f7;
+}
+
+.svopt-advanced-summary:focus-visible {
+	outline: 2px solid #2271b1;
+	outline-offset: -2px;
+}
+
+.svopt-advanced-details[open] .svopt-advanced-summary {
+	border-bottom: 1px solid #dcdcde;
+	border-bottom-left-radius: 0;
+	border-bottom-right-radius: 0;
+}
+
+.svopt-advanced-summary-left {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: 8px;
+}
+
+.svopt-advanced-chevron {
+	display: inline-block;
+	width: 0;
+	height: 0;
+	border-top: 5px solid transparent;
+	border-bottom: 5px solid transparent;
+	border-left: 6px solid #50575e;
+	transition: transform 0.15s ease;
+}
+
+.svopt-advanced-details[open] .svopt-advanced-chevron {
+	transform: rotate(90deg);
+}
+
+.svopt-advanced-title {
+	font-size: 14px;
+	font-weight: 600;
+	color: #1d2327;
+}
+
+.svopt-advanced-badge {
+	display: inline-block;
+	padding: 2px 8px;
+	font-size: 11px;
+	font-weight: 600;
+	border-radius: 999px;
+	background: #fcf9e8;
+	color: #614200;
+	border: 1px solid #dba617;
+	white-space: nowrap;
+}
+
+.svopt-advanced-active-badge {
+	display: inline-block;
+	padding: 2px 8px;
+	font-size: 11px;
+	font-weight: 600;
+	border-radius: 999px;
+	background: #f0f6fc;
+	color: #0a4b78;
+	border: 1px solid #b8d7f0;
+	white-space: nowrap;
+}
+
+.svopt-advanced-summary-hint {
+	font-size: 12px;
+	color: #646970;
+}
+
+.svopt-advanced-body {
+	padding: 16px 18px 8px;
+}
+
+.svopt-advanced-notice {
+	padding: 10px 14px;
+	margin-bottom: 12px;
+	background: #fcf9e8;
+	border: 1px solid #e6d394;
+	border-left: 4px solid #dba617;
+	border-radius: 4px;
+}
+
+.svopt-advanced-notice p {
+	margin: 0;
+	font-size: 13px;
+	color: #1d2327;
+	line-height: 1.45;
+}
+
+.svopt-advanced-body .form-table {
+	margin-top: 0;
+}

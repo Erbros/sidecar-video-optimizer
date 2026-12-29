@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 3.1.5
+Stable tag: 4.0.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -46,14 +46,13 @@ The companion Docker container source code and setup templates are available at 
 3. Open **Settings → Sidecar Video Optimizer** to review video limits, allowed formats, and poster options.
 
 = Step 2: Run the Required Companion Docker Container =
-Choose the mode matching your hosting setup:
+One sidecar container can serve one or many WordPress sites in any mix of Local and Remote connections:
 
-* **Local (WordPress + Docker on the same server):**
-  Copy the `WP_URL`, one-time `WP_SECRET`, and Compose snippet from **Settings → Sidecar Video Optimizer**, and deploy `ghcr.io/erbros/sidecar-video-optimizer:latest` with your WordPress `wp-content/uploads` directory mounted at `/uploads` (see `docker-compose.example.yml` in the GitHub repository).
-* **Remote (WordPress and Docker on different servers / shared hosting):**
-  Switch **Deployment Mode** to **Remote** on the plugin settings page, then copy the generated `docker-compose` snippet (with your `WP_URL` and `WP_SECRET`) to your Docker host and start the sidecar container. The container automatically follows your WordPress Operating Mode setting.
-
-Once running, the status banner on **Settings → Sidecar Video Optimizer** will change to **Sidecar Online**.
+1. Copy the **WordPress URL**, one-time **Shared Secret**, and ready-made **Docker Compose Snippet** from **Settings → Sidecar Video Optimizer** (see also `docker-compose.example.yml` in the GitHub repository).
+2. Put your `WP_SITE_1_SECRET` in a `.env` file (`WP_SITE_2_*`, `WP_SITE_3_*`, … for additional sites):
+   * **Remote (default — works from any server or web host):** Leave `volumes:` and `WP_SITE_1_UPLOADS_DIR` commented out.
+   * **Local (same server as WordPress — faster direct file access):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR` (e.g. `/uploads/site1`) and point the volume to that site's `wp-content/uploads` folder.
+3. Start `ghcr.io/erbros/sidecar-video-optimizer:latest`. WordPress automatically detects whether the connected sidecar is Local or Remote and switches the banner to **Sidecar Online**.
 
 == Frequently Asked Questions ==
 
@@ -61,7 +60,7 @@ Once running, the status banner on **Settings → Sidecar Video Optimizer** will
 **Yes.** The WordPress plugin manages uploads, settings, posters, and metadata, while all actual video conversion and frame extraction happen inside the companion Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).
 
 = Can I use this if my WordPress site is on shared hosting? =
-**Yes.** Choose **Remote** mode in settings and run the sidecar container on any Linux machine, VPS, NAS, or home server with Docker. The container pulls jobs outward over HTTPS, so you do not need Docker on your web host or open inbound ports on your Docker host.
+**Yes.** Run the sidecar container on any Linux machine, VPS, NAS, or home server with Docker using `WP_SITE_1_URL` and `WP_SITE_1_SECRET` (without `WP_SITE_1_UPLOADS_DIR`). The container automatically runs in Remote mode and pulls jobs outward over HTTPS, so you do not need Docker on your web host or open inbound ports on your Docker host.
 
 = Does this plugin send videos to an external cloud service? =
 No. All video processing happens exclusively on hardware you control—either on the same host (Local mode) or on your own separate Docker server (Remote mode).
@@ -70,6 +69,14 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 4.0.0 =
+* **Breaking change (clean v4 configuration):** Removed the "primary" site concept (`WP_URL`/`WP_SECRET`) and the Local/Remote mode selector in WordPress Settings. Every site is now configured uniformly in Docker as `WP_SITE_1_URL` + `WP_SITE_1_SECRET` (`WP_SITE_2_*`, `WP_SITE_3_*`, …) — working out of the box in Remote mode, with Local direct file access enabled per site by uncommenting `volumes:` and `WP_SITE_N_UPLOADS_DIR`.
+* Added full **Multi-Site Local Mode** support so a single sidecar container can process multiple Local WordPress sites directly on disk alongside any number of Remote sites, with independent per-site polling intervals and multi-directory permission checks in `entrypoint.sh`.
+* Added multi-layer connection and directory safety guards: rejects legacy `WP_URL`/`WP_SECRET` with a clear migration error, blocks duplicate URLs, overlapping/nested `UPLOADS_DIR` paths, duplicate host mounts sharing the same device/inode, duplicate connections pointing to the same WordPress installation (`site_id`), and cross-wired upload mounts (verifying file size and leading 4 KB SHA-256 before modifying local files).
+* Added automatic site domain log labels fetched from each WordPress installation's own Site Address (`home_url()`) instead of internal Docker hostnames.
+* Added collapsible **Advanced Encoding Settings** in WordPress Settings: **Max Frame Rate (FPS)**, **Encoding Speed Preset** (`fast` / `balanced` / `quality`), and **Remove Audio (Silent Mode)**.
+* Unified `docker-compose.example.yml` to show both Local and Remote connections in one documented example file and removed `docker-compose.remote.example.yml`.
 
 = 3.1.5 =
 * Preserved original file extensions and MIME types (such as `.mov` and `.webm`) on upload whenever video optimization is disabled or the sidecar container is offline, with `.mp4` stem-collision protection and seamless URL/MIME migration across Gutenberg Video blocks and Classic `<video>`/`<source>` HTML once the sidecar reconnects.
@@ -143,6 +150,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 4.0.0 =
+Breaking upgrade from v3.x: update both the WordPress plugin and Docker image to 4.0.0, replace WP_URL/WP_SECRET with WP_SITE_1_URL/WP_SITE_1_SECRET, and add WP_SITE_1_UPLOADS_DIR for Local connections (mode is now auto-detected from Docker).
 
 = 3.1.5 =
 Preserves native video extensions and previews uploads immediately in the block editor when the sidecar is offline, seamlessly migrating URLs once online, and inherits the original video author on generated posters.

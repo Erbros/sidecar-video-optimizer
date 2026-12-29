@@ -3,7 +3,7 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           3.1.5
+ * Version:           4.0.0
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
@@ -16,8 +16,8 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '3.1.5' );
-define( 'SVOPT_MIN_WORKER_VERSION', '3.0.0' );
+define( 'SVOPT_VERSION', '4.0.0' );
+define( 'SVOPT_MIN_WORKER_VERSION', '4.0.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'SVOPT_OPTION_KEY', 'svopt_settings' );
@@ -274,7 +274,6 @@ function svopt_get_enabled_video_extensions( $settings = null ) {
  */
 function svopt_get_default_settings() {
 	return array(
-		'mode'                          => 'local',
 		'enabled'                       => true,
 		'max_width'                     => 1920,
 		'max_height'                    => 1080,
@@ -284,6 +283,9 @@ function svopt_get_default_settings() {
 		'transcode_max_bitrate'         => 6000000,
 		'prefer_vaapi'                  => true,
 		'audio_bitrate'                 => '128k',
+		'max_fps'                       => 0,
+		'encode_preset'                 => 'balanced',
+		'remove_audio'                  => false,
 		'allowed_extensions'            => svopt_get_default_allowed_extensions(),
 		'generate_poster'               => true,
 		'poster_position_percent'       => 25,

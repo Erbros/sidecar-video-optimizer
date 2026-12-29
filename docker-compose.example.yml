@@ -1,70 +1,90 @@
 services:
-  db:
-    image: mariadb:11
-    restart: unless-stopped
-    environment:
-      MARIADB_DATABASE: wordpress
-      MARIADB_USER: wordpress
-      MARIADB_PASSWORD: wordpress_password
-      MARIADB_ROOT_PASSWORD: root_password
-    volumes:
-      - db_data:/var/lib/mysql
-
-  wordpress:
-    image: wordpress:latest
-    restart: unless-stopped
-    depends_on:
-      - db
-    ports:
-      - "8080:80"
-    environment:
-      WORDPRESS_DB_HOST: db:3306
-      WORDPRESS_DB_NAME: wordpress
-      WORDPRESS_DB_USER: wordpress
-      WORDPRESS_DB_PASSWORD: wordpress_password
-    volumes:
-      - wp_core:/var/www/html
-      - wp_uploads:/var/www/html/wp-content/uploads
-      # Mount the plugin directory directly for local testing:
-      - ./plugin:/var/www/html/wp-content/plugins/sidecar-video-optimizer
-
   sidecar-video-optimizer:
     # Multi-arch image (linux/amd64 + linux/arm64):
-    # - Intel & AMD VAAPI hardware acceleration is used automatically on hosts with /dev/dri
-    # - NVIDIA NVENC (h264_nvenc) is used automatically when exposed via NVIDIA Container Toolkit
-    # - ARM64 / CPU-only hosts automatically use libx264 CPU encoding
+    # - Connect 1 or many WordPress sites (mix of Local and Remote in the same container).
+    # - No open incoming ports needed on your Docker server.
+    # - GPU acceleration (Intel/AMD VAAPI, NVIDIA NVENC) is auto-detected, with CPU fallback.
     image: ghcr.io/erbros/sidecar-video-optimizer:latest
-    # To build locally instead of pulling from GHCR, uncomment:
-    # build: ./docker
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
-    # Intel Quick Sync / AMD Radeon VAAPI hardware acceleration (Linux hosts with /dev/dri).
-    # Remove or comment out the `devices` block on CPU-only hosts, macOS, or NVIDIA-only hosts.
+
+    # Optional: Intel / AMD GPU hardware acceleration on Linux servers with /dev/dri.
+    # Comment out or remove the `devices:` block if your server has no /dev/dri GPU folder.
     devices:
       - /dev/dri:/dev/dri
-    # For NVIDIA NVENC hardware encoding, install NVIDIA Container Toolkit and uncomment:
-    # gpus: all
-    depends_on:
-      - wordpress
-    environment:
-      # Copy WP_SECRET from WordPress Admin -> Settings -> Sidecar Video Optimizer.
-      # Operating Mode (Local vs Remote) is configured in WordPress Settings.
-      # ALLOW_INSECURE_HTTP: "true" is required whenever WP_URL uses plain http://.
-      WP_URL: http://wordpress
-      WP_SECRET: ${WP_SECRET}
-      ALLOW_INSECURE_HTTP: "true"
-      PUID: 33
-      PGID: 33
-      CPU_CORES: "0,1"
-      NICE_LEVEL: 19
-      ENABLE_VAAPI: "true"
-      VAAPI_DEVICE: /dev/dri/renderD128
-      ENABLE_NVENC: "auto"
-    volumes:
-      - wp_uploads:/uploads
 
-volumes:
-  db_data:
-  wp_core:
-  wp_uploads:
+    # Optional: NVIDIA GPU hardware acceleration (install NVIDIA Container Toolkit on host and uncomment):
+    # gpus: all
+
+    # Optional — Local mode (faster direct file access when Docker is on the SAME server as WordPress):
+    # Leave this commented out to start in Remote mode (works from any server right away).
+    # To use Local mode for a site, uncomment `volumes:` below AND its matching `WP_SITE_N_UPLOADS_DIR`
+    # under `environment:`. Each Local site must use its own separate folder (e.g. /uploads/site1, /uploads/site3).
+    # volumes:
+    #   - /path/to/site1/wp-content/uploads:/uploads/site1
+    #   # Second Local WordPress site on the same server (must be a separate host & container path):
+    #   # - /path/to/site3/wp-content/uploads:/uploads/site3
+
+    environment:
+      # Video quality, resolution, bitrate, frame rate, audio, format, and poster settings are all
+      # configured per site in WordPress Admin -> Settings -> Sidecar Video Optimizer.
+      # Container logs automatically display each site's WordPress domain name.
+
+      # =========================================================================
+      # Site 1 — Ready to run out of the box (Remote by default, or Local if uncommented)
+      #   Required: WP_SITE_1_URL + WP_SITE_1_SECRET (from WordPress plugin settings)
+      #   Put WP_SITE_1_SECRET in a local .env file so you never commit secrets to Git.
+      # =========================================================================
+      WP_SITE_1_URL: https://your-wordpress-site.example # Or internal Docker URL like http://wordpress
+      WP_SITE_1_SECRET: ${WP_SITE_1_SECRET}
+      # WP_SITE_1_SECRET_FILE: /run/secrets/wp_site_1_secret # Alternative using Docker Secrets
+      # Same server as WordPress? Uncomment this line AND `volumes:` above for faster Local access:
+      # WP_SITE_1_UPLOADS_DIR: /uploads/site1
+      # Uncomment if any site URL uses http:// instead of https:// (for example http://wordpress):
+      # ALLOW_INSECURE_HTTP: "true"
+
+      # =========================================================================
+      # Site 2 — Example: Adding another Remote WordPress site (separate server / web host)
+      #   Uncomment these two lines — no volume mount or UPLOADS_DIR needed.
+      # =========================================================================
+      # WP_SITE_2_URL: https://second-site.example
+      # WP_SITE_2_SECRET: ${WP_SITE_2_SECRET}
+      # WP_SITE_2_SECRET_FILE: /run/secrets/wp_site_2_secret
+
+      # =========================================================================
+      # Site 3 — Example: Adding another Local WordPress site on this same server
+      #   Uncomment these lines AND add its matching volume under `volumes:` above:
+      #     - /path/to/site3/wp-content/uploads:/uploads/site3
+      #   Each Local site must point to its own separate uploads folder.
+      # =========================================================================
+      # WP_SITE_3_URL: http://wordpress-site3
+      # WP_SITE_3_SECRET: ${WP_SITE_3_SECRET}
+      # WP_SITE_3_UPLOADS_DIR: /uploads/site3
+
+      # --- Optional: Sidecar name (shown with built-in default) ---
+      # Friendly name shown in WordPress status and startup logs (default: "svopt-<hostname>").
+      # WORKER_ID: "home-gpu-sidecar"
+
+      # --- Optional: Local uploads file ownership (shown with built-in defaults) ---
+      # UID/GID matching your Local WordPress wp-content/uploads folders (default: 33:33 = www-data on
+      # Debian/Ubuntu, 82:82 on Alpine; check host ownership with `stat -c '%u:%g' /path/to/uploads`).
+      # PUID: 33
+      # PGID: 33
+
+      # --- Optional: Hardware acceleration (auto-detected; uncomment only to override) ---
+      # Enable Intel/AMD VAAPI when /dev/dri is mounted ("true" or "false", default: "true").
+      # ENABLE_VAAPI: "true"
+      # Linux DRM render node path (default: /dev/dri/renderD128 = first GPU on Linux).
+      # Only change on multi-GPU hosts (check `ls -l /dev/dri` on host, e.g. /dev/dri/renderD129).
+      # VAAPI_DEVICE: /dev/dri/renderD128
+      # NVIDIA NVENC encoding: "auto" (use if GPU exposed), "true", or "false" (default: "auto").
+      # ENABLE_NVENC: "auto"
+
+      # --- Optional: CPU scheduling & logging (shown with built-in defaults) ---
+      # Pin FFmpeg to specific CPU cores via taskset, e.g. "0,1" or "0-3" (default: "" = all cores).
+      # CPU_CORES: ""
+      # Background CPU priority from 0 (normal) to 19 (lowest impact, default: 19).
+      # NICE_LEVEL: 19
+      # Log verbosity: "info" (default) or "debug" (verbose FFmpeg/transcode troubleshooting).
+      # LOG_LEVEL: "info"

@@ -29,6 +29,9 @@ DEFAULT_TRANSCODE_MAX_BITRATE=6000000
 DEFAULT_CRF=23
 DEFAULT_VAAPI_QP=24
 DEFAULT_AUDIO_BITRATE="128k"
+DEFAULT_MAX_FPS=0
+DEFAULT_ENCODE_PRESET="balanced"
+DEFAULT_REMOVE_AUDIO="false"
 DEFAULT_ALLOWED_EXTENSIONS="mp4,mov,m4v,webm,mkv,avi,3gp,3g2,wmv,ogv,mpg,mpeg,flv"
 DEFAULT_GENERATE_POSTER="true"
 DEFAULT_POSTER_POSITION_PERCENT=25
@@ -496,6 +499,9 @@ load_config() {
         CFG_VAAPI_QP="$DEFAULT_VAAPI_QP"
         CFG_PREFER_VAAPI="$ENABLE_VAAPI"
         CFG_AUDIO_BITRATE="$DEFAULT_AUDIO_BITRATE"
+        CFG_MAX_FPS="$DEFAULT_MAX_FPS"
+        CFG_ENCODE_PRESET="$DEFAULT_ENCODE_PRESET"
+        CFG_REMOVE_AUDIO="$DEFAULT_REMOVE_AUDIO"
         CFG_ALLOWED_EXTENSIONS="$DEFAULT_ALLOWED_EXTENSIONS"
         CFG_GENERATE_POSTER="$DEFAULT_GENERATE_POSTER"
         CFG_POSTER_PERCENT="$DEFAULT_POSTER_POSITION_PERCENT"
@@ -519,6 +525,9 @@ load_config() {
     CFG_VAAPI_QP="$DEFAULT_VAAPI_QP"
     CFG_PREFER_VAAPI="$ENABLE_VAAPI"
     CFG_AUDIO_BITRATE="$DEFAULT_AUDIO_BITRATE"
+    CFG_MAX_FPS="$DEFAULT_MAX_FPS"
+    CFG_ENCODE_PRESET="$DEFAULT_ENCODE_PRESET"
+    CFG_REMOVE_AUDIO="$DEFAULT_REMOVE_AUDIO"
     CFG_ALLOWED_EXTENSIONS="$DEFAULT_ALLOWED_EXTENSIONS"
     CFG_GENERATE_POSTER="$DEFAULT_GENERATE_POSTER"
     CFG_POSTER_PERCENT="$DEFAULT_POSTER_POSITION_PERCENT"
@@ -540,7 +549,10 @@ load_config() {
             (if has("allowed_extensions") and (.allowed_extensions | type == "array") then (.allowed_extensions | map(tostring | ascii_downcase | gsub("[^a-z0-9]"; "")) | map(select(length > 0)) | unique | join(",")) else "_UNSET_" end),
             (if has("generate_poster") then (.generate_poster | tostring) else "_UNSET_" end),
             (if (.poster_position_percent // null) != null then ((.poster_position_percent | tonumber? // "_UNSET_") | tostring) else "_UNSET_" end),
-            (if has("scan_existing_on_start") then (.scan_existing_on_start | tostring) else "_UNSET_" end)
+            (if has("scan_existing_on_start") then (.scan_existing_on_start | tostring) else "_UNSET_" end),
+            (if (.max_fps // null) != null then ((.max_fps | tonumber? // 0) | tostring) else "_UNSET_" end),
+            (.encode_preset // "_UNSET_"),
+            (if has("remove_audio") then (.remove_audio | tostring) else "_UNSET_" end)
         ] | .[]
         end
     ' "$CONFIG_FILE" 2>/dev/null)"; then
@@ -549,7 +561,7 @@ load_config() {
         return 0
     fi
 
-    local v_en v_mw v_mh v_mb v_tmb v_crf v_vqp v_vaapi v_ab v_exts v_gp v_pp v_scan_start
+    local v_en v_mw v_mh v_mb v_tmb v_crf v_vqp v_vaapi v_ab v_exts v_gp v_pp v_scan_start v_max_fps v_preset v_rm_audio
     {
         IFS= read -r v_en
         IFS= read -r v_mw
@@ -564,6 +576,9 @@ load_config() {
         IFS= read -r v_gp
         IFS= read -r v_pp
         IFS= read -r v_scan_start
+        IFS= read -r v_max_fps
+        IFS= read -r v_preset
+        IFS= read -r v_rm_audio
     } <<EOF
 $parsed
 EOF
@@ -587,6 +602,24 @@ EOF
     [ "$v_gp" != "_UNSET_" ] && [ -n "$v_gp" ] && CFG_GENERATE_POSTER="$v_gp"
     [ "$v_pp" != "_UNSET_" ] && [ -n "$v_pp" ] && CFG_POSTER_PERCENT="$v_pp"
     [ "$v_scan_start" != "_UNSET_" ] && [ -n "$v_scan_start" ] && CFG_SCAN_EXISTING_ON_START="$v_scan_start"
+
+    case "$v_max_fps" in
+        24|30|60) CFG_MAX_FPS="$v_max_fps" ;;
+        0) CFG_MAX_FPS=0 ;;
+    esac
+
+    local norm_preset
+    norm_preset="$(to_lower "$v_preset")"
+    case "$norm_preset" in
+        fast|balanced|quality) CFG_ENCODE_PRESET="$norm_preset" ;;
+    esac
+
+    local norm_rm_audio
+    norm_rm_audio="$(to_lower "$v_rm_audio")"
+    case "$norm_rm_audio" in
+        true|1|yes) CFG_REMOVE_AUDIO="true" ;;
+        false|0|no) CFG_REMOVE_AUDIO="false" ;;
+    esac
 
     CONFIG_LAST_SIG="$cur_cfg_sig"
 }
@@ -746,6 +779,56 @@ bitrate_within_cap() {
     return 1
 }
 
+parse_frame_rate() {
+    local raw="$1"
+    awk -v r="$raw" 'BEGIN {
+        n = split(r, parts, "/")
+        if (n == 2) {
+            num = parts[1] + 0
+            den = parts[2] + 0
+            if (num > 0 && den > 0) {
+                printf "%.3f", num / den
+                exit
+            }
+            printf "0"
+            exit
+        }
+        val = r + 0
+        if (val > 0) {
+            printf "%.3f", val
+        } else {
+            printf "0"
+        }
+    }'
+}
+
+extract_stream_fps() {
+    local stream_json="$1"
+    local avg_raw r_raw fps_val
+    avg_raw="$(printf '%s' "$stream_json" | jq -r '.avg_frame_rate // "0/0"' 2>/dev/null || echo "0/0")"
+    fps_val="$(parse_frame_rate "$avg_raw")"
+    if [ "$fps_val" = "0" ]; then
+        r_raw="$(printf '%s' "$stream_json" | jq -r '.r_frame_rate // "0/0"' 2>/dev/null || echo "0/0")"
+        fps_val="$(parse_frame_rate "$r_raw")"
+    fi
+    printf '%s' "$fps_val"
+}
+
+fps_within_cap() {
+    local v_fps="${1:-0}"
+    if ! [ "${CFG_MAX_FPS:-0}" -gt 0 ] 2>/dev/null; then
+        return 0
+    fi
+    awk -v fps="$v_fps" -v cap="$CFG_MAX_FPS" 'BEGIN {
+        f = fps + 0
+        c = cap + 0
+        if (f <= 0 || f <= (c + 0.5)) {
+            exit 0
+        }
+        exit 1
+    }'
+}
+
 wp_optimized_within_limits() {
     local w="$1"
     local h="$2"
@@ -753,10 +836,18 @@ wp_optimized_within_limits() {
     local fmt_br="$4"
     local has_audio="${5:-true}"
     local a_br="${6:-0}"
+    local v_fps="${7:-0}"
+    local any_audio="${8:-$has_audio}"
 
     if [ "${w:-0}" -le 0 ] 2>/dev/null || [ "${h:-0}" -le 0 ] 2>/dev/null; then
         return 1
     fi
+
+    if [ "$CFG_REMOVE_AUDIO" = "true" ] && [ "$any_audio" = "true" ]; then
+        return 1
+    fi
+
+    fps_within_cap "$v_fps" || return 1
 
     local long_edge short_edge max_w max_h
     if [ "$CFG_MAX_WIDTH" -ge "$CFG_MAX_HEIGHT" ] 2>/dev/null; then
@@ -995,12 +1086,13 @@ process_video() {
         return 0
     fi
 
-    local v_codec v_pix_fmt v_width v_height v_color_range v_bit_rate fmt_bit_rate bit_rate duration format_name major_brand
+    local v_codec v_pix_fmt v_width v_height v_color_range v_bit_rate fmt_bit_rate bit_rate duration format_name major_brand v_fps
     v_codec="$(to_lower "$(printf '%s' "$v_stream" | jq -r '.codec_name // ""')")"
     v_pix_fmt="$(to_lower "$(printf '%s' "$v_stream" | jq -r '.pix_fmt // ""')")"
     v_width="$(printf '%s' "$v_stream" | jq -r '.width // 0')"
     v_height="$(printf '%s' "$v_stream" | jq -r '.height // 0')"
     v_color_range="$(to_lower "$(printf '%s' "$v_stream" | jq -r '.color_range // ""')")"
+    v_fps="$(extract_stream_fps "$v_stream")"
     v_bit_rate="$(printf '%s' "$v_stream" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor')"
     fmt_bit_rate="$(printf '%s' "$probe_json" | jq -r '((.format.bit_rate // "0") | tonumber? // 0) | floor')"
     bit_rate="$v_bit_rate"
@@ -1053,6 +1145,11 @@ process_video() {
         log_msg "WARN" "No decodable audio stream found in $rel_path (skipped unsupported audio stream(s): ${skipped_audio_list}); transcoding video without audio"
     fi
 
+    local any_audio="false"
+    if [ "$has_audio" = "true" ] || [ "$skipped_audio_count" -gt 0 ]; then
+        any_audio="true"
+    fi
+
     local dir base ext base_no_ext
     dir="$(dirname -- "$filepath")"
     base="$(basename -- "$filepath")"
@@ -1096,8 +1193,8 @@ process_video() {
     fi
 
     if [ "$ext" = "mp4" ] && has_wp_optimized_tag "$probe_json"; then
-        if wp_optimized_within_limits "$v_width" "$v_height" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate"; then
-            log_msg "INFO" "Already tagged wp-optimized and within fast-path limits (${v_width}x${v_height}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}); skipping re-encode: $rel_path"
+        if wp_optimized_within_limits "$v_width" "$v_height" "$v_bit_rate" "$fmt_bit_rate" "$has_audio" "$a_bit_rate" "$v_fps" "$any_audio"; then
+            log_msg "INFO" "Already tagged wp-optimized and within fast-path limits (${v_width}x${v_height}, fps=${v_fps}, bitrate=${bit_rate} <= max=${CFG_MAX_BITRATE}); skipping re-encode: $rel_path"
             record_processed_sig "$rel_path" "$current_size" "$current_mtime"
 
             local opt_poster opt_poster_rel="" opt_mtime
@@ -1123,7 +1220,7 @@ process_video() {
             fi
             return 0
         fi
-        log_msg "INFO" "Previously wp-optimized file exceeds fast-path limits (${v_width}x${v_height} vs ${target_max_w}x${target_max_h}, bitrate=${bit_rate} vs max=${CFG_MAX_BITRATE}); re-optimizing: $rel_path"
+        log_msg "INFO" "Previously wp-optimized file exceeds current settings (${v_width}x${v_height} vs ${target_max_w}x${target_max_h}, fps=${v_fps} vs max_fps=${CFG_MAX_FPS}, bitrate=${bit_rate} vs max=${CFG_MAX_BITRATE}, remove_audio=${CFG_REMOVE_AUDIO}); re-optimizing: $rel_path"
     fi
 
     local out_w out_h
@@ -1146,20 +1243,26 @@ process_video() {
             local target_probe
             target_probe="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_format -show_streams -- "$target_file" 2>/dev/null || true)"
             if [ -n "$target_probe" ] && has_wp_optimized_tag "$target_probe"; then
-                local tgt_v tgt_a tgt_w tgt_h tgt_v_br tgt_fmt_br tgt_has_audio tgt_a_br tgt_dur tgt_size tgt_mtime
+                local tgt_v tgt_a tgt_w tgt_h tgt_v_br tgt_fmt_br tgt_has_audio tgt_a_br tgt_dur tgt_size tgt_mtime tgt_fps tgt_any_audio tgt_audio_count
                 tgt_v="$(printf '%s' "$target_probe" | jq -c '[.streams[] | select(.codec_type=="video" and ((.disposition.attached_pic // 0) == 0))][0] // empty')"
                 tgt_a="$(printf '%s' "$target_probe" | jq -c '[.streams[] | select(.codec_type=="audio")][0] // empty')"
                 tgt_w="$(printf '%s' "$tgt_v" | jq -r '.width // 0' 2>/dev/null || echo 0)"
                 tgt_h="$(printf '%s' "$tgt_v" | jq -r '.height // 0' 2>/dev/null || echo 0)"
                 tgt_v_br="$(printf '%s' "$tgt_v" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor' 2>/dev/null || echo 0)"
                 tgt_fmt_br="$(printf '%s' "$target_probe" | jq -r '((.format.bit_rate // "0") | tonumber? // 0) | floor' 2>/dev/null || echo 0)"
+                tgt_fps="$(extract_stream_fps "$tgt_v")"
                 tgt_has_audio="false"
                 tgt_a_br="0"
                 if [ -n "$tgt_a" ]; then
                     tgt_has_audio="true"
                     tgt_a_br="$(printf '%s' "$tgt_a" | jq -r '((.bit_rate // "0") | tonumber? // 0) | floor' 2>/dev/null || echo 0)"
                 fi
-                if wp_optimized_within_limits "$tgt_w" "$tgt_h" "$tgt_v_br" "$tgt_fmt_br" "$tgt_has_audio" "$tgt_a_br"; then
+                tgt_audio_count="$(printf '%s' "$target_probe" | jq -r '[(.streams // [])[] | select(.codec_type=="audio")] | length' 2>/dev/null || echo 0)"
+                tgt_any_audio="false"
+                if [ "${tgt_audio_count:-0}" -gt 0 ] 2>/dev/null; then
+                    tgt_any_audio="true"
+                fi
+                if wp_optimized_within_limits "$tgt_w" "$tgt_h" "$tgt_v_br" "$tgt_fmt_br" "$tgt_has_audio" "$tgt_a_br" "$tgt_fps" "$tgt_any_audio"; then
                     log_msg "INFO" "Target MP4 already exists and is optimized within current limits, syncing source $rel_path -> $target_rel_path"
                     tgt_dur="$(printf '%s' "$target_probe" | jq -r '(.format.duration // "0") | tonumber? // 0' 2>/dev/null || echo 0)"
                     tgt_size="$(get_file_size "$target_file")"
@@ -1193,12 +1296,17 @@ process_video() {
 
     # Compatibility & fast-path eligibility check
     local video_stream_compatible="true"
+    local apply_fps_cap="false"
     if [ "$use_noautorotate" = "true" ]; then video_stream_compatible="false"; fi
     if [ "$v_codec" != "h264" ] || [ "$v_pix_fmt" != "yuv420p" ]; then video_stream_compatible="false"; fi
     if [ "$v_color_range" = "pc" ] || [ "$v_color_range" = "jpeg" ]; then video_stream_compatible="false"; fi
     if [ "$rotation" != "0" ]; then video_stream_compatible="false"; fi
     if [ "$v_width" -gt "$target_max_w" ] 2>/dev/null || [ "$v_height" -gt "$target_max_h" ] 2>/dev/null; then video_stream_compatible="false"; fi
     if [ $((v_width % 2)) -ne 0 ] || [ $((v_height % 2)) -ne 0 ]; then video_stream_compatible="false"; fi
+    if ! fps_within_cap "$v_fps"; then
+        video_stream_compatible="false"
+        apply_fps_cap="true"
+    fi
 
     local format_compatible="$video_stream_compatible"
     local remux_reasons=""
@@ -1217,22 +1325,29 @@ process_video() {
             remux_reasons="${remux_reasons:+${remux_reasons},}container:${format_name}"
             ;;
     esac
-    if [ "$skipped_audio_count" -gt 0 ]; then
-        format_compatible="false"
-        remux_reasons="${remux_reasons:+${remux_reasons},}unsupported_audio:${skipped_audio_list}"
-    fi
-    if [ "$has_audio" = "true" ]; then
-        local audio_compatible="true"
-        if [ "$a_codec" != "aac" ]; then
-            audio_compatible="false"
-        elif ! { [ "$a_channels" -eq 1 ] 2>/dev/null || [ "$a_channels" -eq 2 ] 2>/dev/null; }; then
-            audio_compatible="false"
-        elif ! { [ "$a_sample_rate" -eq 44100 ] 2>/dev/null || [ "$a_sample_rate" -eq 48000 ] 2>/dev/null; }; then
-            audio_compatible="false"
-        fi
-        if [ "$audio_compatible" != "true" ]; then
+    if [ "$CFG_REMOVE_AUDIO" = "true" ]; then
+        if [ "$any_audio" = "true" ]; then
             format_compatible="false"
-            remux_reasons="${remux_reasons:+${remux_reasons},}audio:${a_codec}/${a_channels}ch/${a_sample_rate}Hz"
+            remux_reasons="${remux_reasons:+${remux_reasons},}remove_audio"
+        fi
+    else
+        if [ "$skipped_audio_count" -gt 0 ]; then
+            format_compatible="false"
+            remux_reasons="${remux_reasons:+${remux_reasons},}unsupported_audio:${skipped_audio_list}"
+        fi
+        if [ "$has_audio" = "true" ]; then
+            local audio_compatible="true"
+            if [ "$a_codec" != "aac" ]; then
+                audio_compatible="false"
+            elif ! { [ "$a_channels" -eq 1 ] 2>/dev/null || [ "$a_channels" -eq 2 ] 2>/dev/null; }; then
+                audio_compatible="false"
+            elif ! { [ "$a_sample_rate" -eq 44100 ] 2>/dev/null || [ "$a_sample_rate" -eq 48000 ] 2>/dev/null; }; then
+                audio_compatible="false"
+            fi
+            if [ "$audio_compatible" != "true" ]; then
+                format_compatible="false"
+                remux_reasons="${remux_reasons:+${remux_reasons},}audio:${a_codec}/${a_channels}ch/${a_sample_rate}Hz"
+            fi
         fi
     fi
 
@@ -1297,7 +1412,9 @@ process_video() {
     input_args+=("-i" "$filepath")
 
     local -a audio_args=()
-    if [ "$has_audio" = "true" ]; then
+    if [ "$CFG_REMOVE_AUDIO" = "true" ]; then
+        audio_args+=("-an")
+    elif [ "$has_audio" = "true" ]; then
         audio_args+=("-map" "0:${a_index}" "-c:a" "aac" "-ac" "2" "-ar" "48000" "-b:a" "$CFG_AUDIO_BITRATE")
     else
         audio_args+=("-an")
@@ -1357,16 +1474,40 @@ process_video() {
         compute_hw_accel_label
     fi
 
+    local cpu_preset="medium"
+    local nvenc_preset="$NVENC_PRESET"
+    case "$CFG_ENCODE_PRESET" in
+        fast)
+            cpu_preset="faster"
+            nvenc_preset="p3"
+            ;;
+        quality)
+            cpu_preset="slow"
+            nvenc_preset="p6"
+            ;;
+        *)
+            cpu_preset="medium"
+            nvenc_preset="$NVENC_PRESET"
+            ;;
+    esac
+
+    local fps_vf_prefix=""
+    local fps_log_note=""
+    if [ "$apply_fps_cap" = "true" ]; then
+        fps_vf_prefix="fps=${CFG_MAX_FPS},"
+        fps_log_note=", fps_cap=${CFG_MAX_FPS}"
+    fi
+
     # Tier 0: NVIDIA NVENC hardware acceleration (CUDA/NVENC when GPU & driver are exposed)
     if [ "$transcode_ok" != "true" ] && [ "$NVENC_AVAILABLE" = "true" ] && [ "$CFG_PREFER_VAAPI" = "true" ]; then
-        local nvenc_vf="scale=${out_w}:${out_h}:flags=lanczos,format=yuv420p"
-        log_msg "INFO" "Transcoding with h264_nvenc (preset=${NVENC_PRESET}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps)"
+        local nvenc_vf="${fps_vf_prefix}scale=${out_w}:${out_h}:flags=lanczos,format=yuv420p"
+        log_msg "INFO" "Transcoding with h264_nvenc (preset=${nvenc_preset}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps${fps_log_note})"
         write_status "processing" "$rel_path" "h264_nvenc"
 
         if run_ffmpeg_with_stall_watchdog "" "$VAAPI_STALL_SECONDS" -nostdin -y -v error \
             "${input_args[@]}" \
             -vf "$nvenc_vf" \
-            -c:v h264_nvenc -preset "$NVENC_PRESET" -rc vbr -cq "$CFG_VAAPI_QP" -b:v "$vaapi_avg_rate" -maxrate "$max_rate" -bufsize "$buf_size" -pix_fmt yuv420p -profile:v high -level:v 4.1 \
+            -c:v h264_nvenc -preset "$nvenc_preset" -rc vbr -cq "$CFG_VAAPI_QP" -b:v "$vaapi_avg_rate" -maxrate "$max_rate" -bufsize "$buf_size" -pix_fmt yuv420p -profile:v high -level:v 4.1 \
             "${audio_args[@]}" \
             "${common_out_args[@]}" \
             "$tmp_out" && [ -s "$tmp_out" ]; then
@@ -1405,21 +1546,25 @@ process_video() {
             driver_worked="false"
             for dec_mode in "${dec_modes[@]}"; do
                 local -a vaapi_in_args=()
+                local -a vaapi_out_args=("${common_out_args[@]}")
                 local vaapi_vf=""
                 if [ "$dec_mode" = "hw" ]; then
                     if [ "$use_noautorotate" = "true" ] || [ "$rotation" = "0" ]; then
                         vaapi_in_args=("-hwaccel" "vaapi" "-hwaccel_device" "$VAAPI_DEVICE" "-hwaccel_output_format" "vaapi" "${input_args[@]}")
                         vaapi_vf="scale_vaapi=w=${out_w}:h=${out_h}:format=nv12:out_color_matrix=bt709:out_range=tv"
+                        if [ "$apply_fps_cap" = "true" ]; then
+                            vaapi_out_args=("-r" "$CFG_MAX_FPS" "${common_out_args[@]}")
+                        fi
                     else
                         vaapi_in_args=("-hwaccel" "vaapi" "-hwaccel_device" "$VAAPI_DEVICE" "${input_args[@]}")
-                        vaapi_vf="format=nv12,hwupload,scale_vaapi=w=${out_w}:h=${out_h}:format=nv12:out_color_matrix=bt709:out_range=tv"
+                        vaapi_vf="${fps_vf_prefix}format=nv12,hwupload,scale_vaapi=w=${out_w}:h=${out_h}:format=nv12:out_color_matrix=bt709:out_range=tv"
                     fi
                 else
                     vaapi_in_args=("-vaapi_device" "$VAAPI_DEVICE" "${input_args[@]}")
-                    vaapi_vf="format=nv12,hwupload,scale_vaapi=w=${out_w}:h=${out_h}:format=nv12:out_color_matrix=bt709:out_range=tv"
+                    vaapi_vf="${fps_vf_prefix}format=nv12,hwupload,scale_vaapi=w=${out_w}:h=${out_h}:format=nv12:out_color_matrix=bt709:out_range=tv"
                 fi
 
-                log_msg "INFO" "Transcoding with h264_vaapi ($VAAPI_DEVICE, driver=${driver_label}, decode=${dec_mode}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps)"
+                log_msg "INFO" "Transcoding with h264_vaapi ($VAAPI_DEVICE, driver=${driver_label}, decode=${dec_mode}): $rel_path -> $target_rel_path (${out_w}x${out_h}, target ${vaapi_avg_rate}, cap ${max_rate} bps${fps_log_note})"
                 write_status "processing" "$rel_path" "h264_vaapi"
 
                 # Tier 1: VBR (target bitrate + maxrate ceiling)
@@ -1429,7 +1574,7 @@ process_video() {
                         -vf "$vaapi_vf" \
                         -c:v h264_vaapi -rc_mode VBR -b:v "$vaapi_avg_rate" -maxrate "$max_rate" -bufsize "$buf_size" -profile:v high -level:v 4.1 \
                         "${audio_args[@]}" \
-                        "${common_out_args[@]}" \
+                        "${vaapi_out_args[@]}" \
                         "$tmp_out" && [ -s "$tmp_out" ]; then
                         transcode_ok="true"
                         encoded_codec="h264_vaapi"
@@ -1454,7 +1599,7 @@ process_video() {
                         -vf "$vaapi_vf" \
                         -c:v h264_vaapi -rc_mode CQP -qp "$CFG_VAAPI_QP" -profile:v high -level:v 4.1 \
                         "${audio_args[@]}" \
-                        "${common_out_args[@]}" \
+                        "${vaapi_out_args[@]}" \
                         "$tmp_out" && [ -s "$tmp_out" ]; then
                         driver_worked="true"
                         VAAPI_DRIVER_MODE="${drv:-default}"
@@ -1475,7 +1620,7 @@ process_video() {
                                     -vf "$vaapi_vf" \
                                     -c:v h264_vaapi -rc_mode CQP -qp "$retry_qp" -profile:v high -level:v 4.1 \
                                     "${audio_args[@]}" \
-                                    "${common_out_args[@]}" \
+                                    "${vaapi_out_args[@]}" \
                                     "$tmp_out" && [ -s "$tmp_out" ]; then
                                     cqp_br="$(ffprobe -v quiet -protocol_whitelist file,pipe -print_format json -show_streams -- "$tmp_out" 2>/dev/null | jq -r '[.streams[] | select(.codec_type=="video")][0].bit_rate // 0' 2>/dev/null || echo 0)"
                                     if [ "$cqp_br" -le "$cqp_limit" ] 2>/dev/null || [ "$cqp_br" -eq 0 ] 2>/dev/null; then
@@ -1526,13 +1671,13 @@ process_video() {
 
     # Fallback: libx264 CPU encoding (constrained CRF capped by max_rate)
     if [ "$transcode_ok" != "true" ]; then
-        local cpu_vf="scale=${out_w}:${out_h}:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
-        log_msg "INFO" "Transcoding with libx264 (CPU): $rel_path -> $target_rel_path (${out_w}x${out_h}, cap ${max_rate} bps)"
+        local cpu_vf="${fps_vf_prefix}scale=${out_w}:${out_h}:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv"
+        log_msg "INFO" "Transcoding with libx264 (CPU, preset=${cpu_preset}): $rel_path -> $target_rel_path (${out_w}x${out_h}, cap ${max_rate} bps${fps_log_note})"
         write_status "processing" "$rel_path" "libx264"
         if run_throttled ffmpeg -nostdin -y -v error \
             "${input_args[@]}" \
             -vf "$cpu_vf" \
-            -c:v libx264 -preset medium -crf "$CFG_CRF" -maxrate "$max_rate" -bufsize "$buf_size" -profile:v high -level:v 4.1 -pix_fmt yuv420p \
+            -c:v libx264 -preset "$cpu_preset" -crf "$CFG_CRF" -maxrate "$max_rate" -bufsize "$buf_size" -profile:v high -level:v 4.1 -pix_fmt yuv420p \
             "${audio_args[@]}" \
             "${common_out_args[@]}" \
             "$tmp_out"; then

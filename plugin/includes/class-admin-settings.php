@@ -150,23 +150,6 @@ class SVOPT_Admin_Settings {
 		);
 
 		add_settings_section(
-			'svopt_mode_section',
-			__( 'Deployment Mode', 'sidecar-video-optimizer' ),
-			function () {
-				echo '<p>' . esc_html__( 'Choose whether Docker runs on the same server as WordPress or on a separate machine.', 'sidecar-video-optimizer' ) . '</p>';
-			},
-			'sidecar-video-optimizer'
-		);
-
-		add_settings_field(
-			'svopt_mode',
-			__( 'Operating Mode', 'sidecar-video-optimizer' ),
-			array( $this, 'render_mode_field' ),
-			'sidecar-video-optimizer',
-			'svopt_mode_section'
-		);
-
-		add_settings_section(
 			'svopt_transcode_section',
 			__( 'Video Optimization Settings', 'sidecar-video-optimizer' ),
 			function () {
@@ -313,6 +296,48 @@ class SVOPT_Admin_Settings {
 			'svopt_poster_section',
 			__( 'Set preload="none" on videos that have a poster image (avoiding eager video downloads on page load) and add playsinline for smooth mobile playback.', 'sidecar-video-optimizer' )
 		);
+
+		add_settings_section(
+			'svopt_advanced_section',
+			'',
+			'__return_empty_string',
+			'sidecar-video-optimizer-advanced'
+		);
+
+		$this->add_select_field(
+			'max_fps',
+			__( 'Max Frame Rate (FPS Limit)', 'sidecar-video-optimizer' ),
+			'svopt_advanced_section',
+			array(
+				'0'  => __( 'Keep original frame rate (Default)', 'sidecar-video-optimizer' ),
+				'60' => __( 'Cap at 60 fps (smooth motion, trims 120/240 fps slow-mo uploads)', 'sidecar-video-optimizer' ),
+				'30' => __( 'Cap at 30 fps (recommended to shrink 60 fps mobile videos)', 'sidecar-video-optimizer' ),
+				'24' => __( 'Cap at 24 fps (lowest bandwidth)', 'sidecar-video-optimizer' ),
+			),
+			__( 'Caps videos above this frame rate across GPU (NVENC / VAAPI) and CPU (libx264) encoders. Lower-FPS videos are never upsampled.', 'sidecar-video-optimizer' ),
+			'sidecar-video-optimizer-advanced'
+		);
+
+		$this->add_select_field(
+			'encode_preset',
+			__( 'Encoder Speed & Compression Preset', 'sidecar-video-optimizer' ),
+			'svopt_advanced_section',
+			array(
+				'fast'     => __( 'Faster encoding (lower server load, slightly larger files — libx264 faster / NVENC p3)', 'sidecar-video-optimizer' ),
+				'balanced' => __( 'Balanced speed & compression (Default — libx264 medium / NVENC p4)', 'sidecar-video-optimizer' ),
+				'quality'  => __( 'Higher compression (slower encoding, best detail per MB — libx264 slow / NVENC p6)', 'sidecar-video-optimizer' ),
+			),
+			__( 'Controls the speed-vs-efficiency trade-off when re-encoding with CPU (libx264) or NVIDIA NVENC. Intel/AMD VAAPI always uses its hardware driver defaults.', 'sidecar-video-optimizer' ),
+			'sidecar-video-optimizer-advanced'
+		);
+
+		$this->add_checkbox_field(
+			'remove_audio',
+			__( 'Remove All Audio Tracks (Silent Video)', 'sidecar-video-optimizer' ),
+			'svopt_advanced_section',
+			__( 'Strip audio streams completely (-an) from all optimized videos (useful for muted background or hero loops). Warning: removed audio cannot be recovered once the original video is replaced.', 'sidecar-video-optimizer' ),
+			'sidecar-video-optimizer-advanced'
+		);
 	}
 
 	/**
@@ -322,8 +347,9 @@ class SVOPT_Admin_Settings {
 	 * @param string $label       Field label.
 	 * @param string $section     Section ID.
 	 * @param string $description Optional field description.
+	 * @param string $page        Optional settings page slug.
 	 */
-	private function add_checkbox_field( $key, $label, $section, $description = '' ) {
+	private function add_checkbox_field( $key, $label, $section, $description = '', $page = 'sidecar-video-optimizer' ) {
 		add_settings_field(
 			'svopt_' . $key,
 			$label,
@@ -337,7 +363,7 @@ class SVOPT_Admin_Settings {
 				<?php endif; ?>
 				<?php
 			},
-			'sidecar-video-optimizer',
+			$page,
 			$section
 		);
 	}
@@ -380,8 +406,9 @@ class SVOPT_Admin_Settings {
 	 * @param string               $section     Section ID.
 	 * @param array<string,string> $choices     Value => label choices.
 	 * @param string               $description Optional field description.
+	 * @param string               $page        Optional settings page slug.
 	 */
-	private function add_select_field( $key, $label, $section, $choices, $description = '' ) {
+	private function add_select_field( $key, $label, $section, $choices, $description = '', $page = 'sidecar-video-optimizer' ) {
 		add_settings_field(
 			'svopt_' . $key,
 			$label,
@@ -391,7 +418,7 @@ class SVOPT_Admin_Settings {
 				?>
 				<select id="<?php echo esc_attr( 'svopt_' . $key ); ?>" name="<?php echo esc_attr( SVOPT_OPTION_KEY . '[' . $key . ']' ); ?>">
 					<?php foreach ( $choices as $value => $text ) : ?>
-						<option value="<?php echo esc_attr( $value ); ?>" <?php selected( $current, $value ); ?>><?php echo esc_html( $text ); ?></option>
+						<option value="<?php echo esc_attr( (string) $value ); ?>" <?php selected( $current, (string) $value ); ?>><?php echo esc_html( $text ); ?></option>
 					<?php endforeach; ?>
 				</select>
 				<?php if ( '' !== $description ) : ?>
@@ -399,7 +426,7 @@ class SVOPT_Admin_Settings {
 				<?php endif; ?>
 				<?php
 			},
-			'sidecar-video-optimizer',
+			$page,
 			$section
 		);
 	}
@@ -425,7 +452,8 @@ class SVOPT_Admin_Settings {
 				$mbps           = max( (float) $min_mbps, min( (float) $max_mbps, round( $bps / 1000000, 1 ) ) );
 				$mbps_formatted = number_format( $mbps, 1, '.', '' );
 				$audio_raw      = isset( $settings['audio_bitrate'] ) ? (string) $settings['audio_bitrate'] : '128k';
-				$audio_kbps     = max( 32, (int) preg_replace( '/[^0-9]/', '', $audio_raw ) );
+				$remove_audio   = ! empty( $settings['remove_audio'] );
+				$audio_kbps     = $remove_audio ? 0 : max( 32, (int) preg_replace( '/[^0-9]/', '', $audio_raw ) );
 				$est_mb         = ( ( ( $mbps * 1000.0 ) + (float) $audio_kbps ) * 60.0 ) / 8000.0;
 				$input_id       = 'svopt_' . $key . '_mbps';
 				$est_id         = 'svopt_' . $key . '_estimate';
@@ -459,14 +487,24 @@ class SVOPT_Admin_Settings {
 					<span class="svopt-mbps-unit"><?php esc_html_e( 'Mbps', 'sidecar-video-optimizer' ); ?></span>
 					<span id="<?php echo esc_attr( $est_id ); ?>" class="svopt-size-estimate">
 						<?php
-						echo esc_html(
-							sprintf(
-								/* translators: 1: estimated size in MB, 2: audio bitrate in kbps */
-								__( 'Est. max ~%1$s MB / 1 min video (incl. %2$d kbps audio)', 'sidecar-video-optimizer' ),
-								number_format_i18n( $est_mb, 1 ),
-								$audio_kbps
-							)
-						);
+						if ( $remove_audio ) {
+							echo esc_html(
+								sprintf(
+									/* translators: %s: estimated size in MB */
+									__( 'Est. max ~%s MB / 1 min video (silent — audio stripped)', 'sidecar-video-optimizer' ),
+									number_format_i18n( $est_mb, 1 )
+								)
+							);
+						} else {
+							echo esc_html(
+								sprintf(
+									/* translators: 1: estimated size in MB, 2: audio bitrate in kbps */
+									__( 'Est. max ~%1$s MB / 1 min video (incl. %2$d kbps audio)', 'sidecar-video-optimizer' ),
+									number_format_i18n( $est_mb, 1 ),
+									$audio_kbps
+								)
+							);
+						}
 						?>
 					</span>
 				</div>
@@ -546,6 +584,18 @@ class SVOPT_Admin_Settings {
 			$audio_bitrate = $defaults['audio_bitrate'];
 		}
 
+		$allowed_fps = array( 0, 24, 30, 60 );
+		$max_fps     = isset( $input['max_fps'] ) ? (int) $input['max_fps'] : (int) $defaults['max_fps'];
+		if ( ! in_array( $max_fps, $allowed_fps, true ) ) {
+			$max_fps = (int) $defaults['max_fps'];
+		}
+
+		$allowed_presets = array( 'fast', 'balanced', 'quality' );
+		$encode_preset   = isset( $input['encode_preset'] ) ? sanitize_key( (string) $input['encode_preset'] ) : (string) $defaults['encode_preset'];
+		if ( ! in_array( $encode_preset, $allowed_presets, true ) ) {
+			$encode_preset = (string) $defaults['encode_preset'];
+		}
+
 		$raw_extensions     = isset( $input['allowed_extensions'] ) && is_array( $input['allowed_extensions'] )
 			? $input['allowed_extensions']
 			: array();
@@ -559,7 +609,6 @@ class SVOPT_Admin_Settings {
 			? $this->parse_mbps_to_bps( $input['transcode_max_bitrate_mbps'], $defaults['transcode_max_bitrate'], 500000, 50000000 )
 			: $this->clamp_int( $input['transcode_max_bitrate'] ?? $defaults['transcode_max_bitrate'], 500000, 50000000 );
 
-		$mode       = isset( $input['mode'] ) && 'remote' === sanitize_key( (string) $input['mode'] ) ? 'remote' : 'local';
 		$had_secret = ( '' !== SVOPT_Remote_API::get_secret() );
 		$secret     = SVOPT_Remote_API::ensure_secret();
 		if ( ! $had_secret && '' !== $secret ) {
@@ -567,7 +616,6 @@ class SVOPT_Admin_Settings {
 		}
 
 		return array(
-			'mode'                          => $mode,
 			'enabled'                       => ! empty( $input['enabled'] ),
 			'max_width'                     => $this->clamp_int( $input['max_width'] ?? $defaults['max_width'], 320, 3840 ),
 			'max_height'                    => $this->clamp_int( $input['max_height'] ?? $defaults['max_height'], 240, 2160 ),
@@ -577,6 +625,9 @@ class SVOPT_Admin_Settings {
 			'transcode_max_bitrate'         => $transcode_max_bitrate,
 			'prefer_vaapi'                  => ! empty( $input['prefer_vaapi'] ),
 			'audio_bitrate'                 => $audio_bitrate,
+			'max_fps'                       => $max_fps,
+			'encode_preset'                 => $encode_preset,
+			'remove_audio'                  => ! empty( $input['remove_audio'] ),
 			'allowed_extensions'            => $allowed_extensions,
 			'generate_poster'               => ! empty( $input['generate_poster'] ),
 			'poster_position_percent'       => $this->clamp_int( $input['poster_position_percent'] ?? $defaults['poster_position_percent'], 0, 95 ),
@@ -635,10 +686,9 @@ class SVOPT_Admin_Settings {
 
 		check_admin_referer( 'svopt_trigger_scan_action' );
 
-		$settings = svopt_get_settings();
-		$sidecar  = $this->meta_sync->get_sidecar_status();
-		$mode     = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-		$queued   = $this->job_queue ? (int) $this->job_queue->enqueue_unprocessed_videos() : 0;
+		$sidecar = $this->meta_sync->get_sidecar_status();
+		$mode    = (string) ( $sidecar['mode'] ?? '' );
+		$queued  = $this->job_queue ? (int) $this->job_queue->enqueue_unprocessed_videos() : 0;
 
 		set_transient(
 			'svopt_scan_notice_' . get_current_user_id(),
@@ -756,7 +806,7 @@ class SVOPT_Admin_Settings {
 					esc_html(
 						sprintf(
 							/* translators: %d: queued unprocessed video count */
-							__( 'Queued %d unprocessed video(s), but the Docker sidecar does not appear online yet. Start the container with WP_URL and WP_SECRET to begin processing.', 'sidecar-video-optimizer' ),
+							__( 'Queued %d unprocessed video(s), but the Docker sidecar does not appear online yet. Start the container with WP_SITE_1_URL and WP_SITE_1_SECRET to begin processing.', 'sidecar-video-optimizer' ),
 							$queued
 						)
 					) .
@@ -772,7 +822,7 @@ class SVOPT_Admin_Settings {
 		if ( get_transient( $secret_key ) ) {
 			delete_transient( $secret_key );
 			echo '<div class="notice notice-success is-dismissible"><p>' .
-				esc_html__( 'Generated a new sidecar shared secret. The previous secret has been permanently invalidated — copy the new secret shown once below and update WP_SECRET in your Docker container.', 'sidecar-video-optimizer' ) .
+				esc_html__( 'Generated a new sidecar shared secret. The previous secret has been permanently invalidated — copy the new secret shown once below and update WP_SITE_1_SECRET (or your site\'s WP_SITE_N_SECRET) in your Docker container.', 'sidecar-video-optimizer' ) .
 				'</p></div>';
 		}
 
@@ -847,9 +897,9 @@ class SVOPT_Admin_Settings {
 			$last_sync_text = __( 'No videos synced yet', 'sidecar-video-optimizer' );
 		}
 
-		$settings       = svopt_get_settings();
-		$mode           = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
+		$mode           = (string) ( $sidecar['mode'] ?? '' );
 		$is_remote      = ( 'remote' === $mode );
+		$is_local       = ( 'local' === $mode );
 		$flashed_secret = '';
 		$flash_key      = 'svopt_flash_secret_' . get_current_user_id();
 		$flash_val      = get_transient( $flash_key );
@@ -865,16 +915,21 @@ class SVOPT_Admin_Settings {
 			$has_secret = true;
 		}
 
-		$state           = (string) ( $sidecar['state'] ?? 'offline' );
-		$current_file    = (string) ( $sidecar['current_file'] ?? '' );
-		$encoder_label   = ! empty( $sidecar['hw_accel_label'] )
+		$state              = (string) ( $sidecar['state'] ?? 'offline' );
+		$current_file       = (string) ( $sidecar['current_file'] ?? '' );
+		$encoder_label      = ! empty( $sidecar['hw_accel_label'] )
 			? (string) $sidecar['hw_accel_label']
 			: ( ! empty( $sidecar['vaapi_available'] ) ? __( 'VAAPI GPU', 'sidecar-video-optimizer' ) : __( 'CPU libx264', 'sidecar-video-optimizer' ) );
-		$heartbeat_age        = $sidecar['heartbeat_age'];
-		$last_error           = (string) ( $sidecar['last_error'] ?? '' );
-		$uploads_missing      = ! empty( $sidecar['uploads_missing'] );
-		$uploads_msg          = $uploads_missing
-			? __( 'WordPress is set to Local mode, but the connected sidecar container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote below.', 'sidecar-video-optimizer' )
+		$heartbeat_age      = $sidecar['heartbeat_age'];
+		$last_error         = (string) ( $sidecar['last_error'] ?? '' );
+		$uploads_missing    = ! empty( $sidecar['uploads_missing'] );
+		$worker_uploads_dir = (string) ( $sidecar['worker_uploads_dir'] ?? '' );
+		$uploads_msg        = $uploads_missing
+			? sprintf(
+				/* translators: %s: configured container uploads directory path */
+				__( 'WP_SITE_N_UPLOADS_DIR (%s) is set in Docker, but that folder is not mounted inside the container. Uncomment and set the matching "volumes:" line in docker-compose.yml, or comment out WP_SITE_N_UPLOADS_DIR to connect remotely.', 'sidecar-video-optimizer' ),
+				'' !== $worker_uploads_dir ? $worker_uploads_dir : '/uploads/site1'
+			)
 			: '';
 		$version_mismatch_msg = ( ! empty( $sidecar['online'] ) && empty( $sidecar['version_compatible'] ) )
 			? (string) ( $sidecar['version_mismatch_message'] ?? '' )
@@ -904,21 +959,27 @@ class SVOPT_Admin_Settings {
 				? __( 'Connected · Optimizing videos remotely', 'sidecar-video-optimizer' )
 				: __( 'Connected · Optimizing videos locally', 'sidecar-video-optimizer' );
 		} elseif ( null !== $heartbeat_age ) {
-			$banner_subline = $is_remote
-				? sprintf(
-					/* translators: %s: elapsed time since sidecar container was last seen */
-					__( 'Last seen %s ago — ensure the sidecar container is running with WP_URL and WP_SECRET.', 'sidecar-video-optimizer' ),
-					$this->format_elapsed_duration( (int) $heartbeat_age )
-				)
-				: sprintf(
-					/* translators: %s: elapsed time since sidecar container was last seen */
-					__( 'Last seen %s ago — ensure the sidecar container is running with WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
-					$this->format_elapsed_duration( (int) $heartbeat_age )
-				);
+			$banner_subline = sprintf(
+				/* translators: %s: elapsed time since sidecar container was last seen */
+				__( 'Last seen %s ago — ensure the sidecar container is running (see connection details below).', 'sidecar-video-optimizer' ),
+				$this->format_elapsed_duration( (int) $heartbeat_age )
+			);
 		} else {
-			$banner_subline = $is_remote
-				? __( 'Start your Docker sidecar with WP_URL and WP_SECRET (see connection details below).', 'sidecar-video-optimizer' )
-				: __( 'Start your Docker sidecar with WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).', 'sidecar-video-optimizer' );
+			$banner_subline = __( 'Start your Docker sidecar with WP_SITE_1_URL and WP_SITE_1_SECRET (see connection details below).', 'sidecar-video-optimizer' );
+		}
+
+		if ( $is_local ) {
+			$mode_label = '' !== $worker_uploads_dir
+				? sprintf(
+					/* translators: %s: container uploads mount path */
+					__( 'Local (%s)', 'sidecar-video-optimizer' ),
+					$worker_uploads_dir
+				)
+				: __( 'Local', 'sidecar-video-optimizer' );
+		} elseif ( $is_remote ) {
+			$mode_label = __( 'Remote', 'sidecar-video-optimizer' );
+		} else {
+			$mode_label = __( 'Not connected yet', 'sidecar-video-optimizer' );
 		}
 
 		$failed_count = isset( $stats['failed_count'] ) ? (int) $stats['failed_count'] : 0;
@@ -1026,8 +1087,8 @@ class SVOPT_Admin_Settings {
 				<table class="widefat striped svopt-status-table">
 					<tbody>
 						<tr>
-							<td><strong><?php esc_html_e( 'Deployment Mode', 'sidecar-video-optimizer' ); ?></strong></td>
-							<td><?php echo $is_remote ? esc_html__( 'Remote', 'sidecar-video-optimizer' ) : esc_html__( 'Local', 'sidecar-video-optimizer' ); ?></td>
+							<td><strong><?php esc_html_e( 'Connection Mode', 'sidecar-video-optimizer' ); ?></strong></td>
+							<td id="svopt-row-mode"><?php echo esc_html( $mode_label ); ?></td>
 						</tr>
 						<tr>
 							<td><strong><?php esc_html_e( 'Sidecar Container', 'sidecar-video-optimizer' ); ?></strong></td>
@@ -1086,8 +1147,8 @@ class SVOPT_Admin_Settings {
 
 				<div class="svopt-maintenance-row">
 					<p class="svopt-maintenance-copy">
-						<strong><?php esc_html_e( 'Re-evaluate After Lowering Settings:', 'sidecar-video-optimizer' ); ?></strong>
-						<?php esc_html_e( 'Clearing optimization history resets tracking status and savings counters so existing videos can be checked again against your current resolution and bitrate limits.', 'sidecar-video-optimizer' ); ?>
+						<strong><?php esc_html_e( 'Re-evaluate After Changing Settings:', 'sidecar-video-optimizer' ); ?></strong>
+						<?php esc_html_e( 'Clearing optimization history resets tracking status and savings counters so existing videos can be checked again against your current resolution, bitrate, frame-rate, and audio settings.', 'sidecar-video-optimizer' ); ?>
 						<strong><?php esc_html_e( 'No video files, poster images, or posts are deleted.', 'sidecar-video-optimizer' ); ?></strong>
 					</p>
 					<form
@@ -1103,7 +1164,7 @@ class SVOPT_Admin_Settings {
 				</div>
 			</div>
 
-			<?php $this->render_worker_connection_card( $mode, $flashed_secret, $has_secret ); ?>
+			<?php $this->render_worker_connection_card( $flashed_secret, $has_secret ); ?>
 
 			<?php $total_videos = isset( $stats['total_videos'] ) ? (int) $stats['total_videos'] : 0; ?>
 			<div class="card svopt-recent-card">
@@ -1192,10 +1253,48 @@ class SVOPT_Admin_Settings {
 				<?php
 				settings_fields( 'svopt_settings_group' );
 				do_settings_sections( 'sidecar-video-optimizer' );
+				$this->render_advanced_settings_panel();
 				submit_button();
 				?>
 			</form>
 		</div>
+		<?php
+	}
+
+	/**
+	 * Render the collapsible Advanced Encoding Settings panel clearly marked for advanced users.
+	 */
+	private function render_advanced_settings_panel() {
+		$settings     = svopt_get_settings();
+		$max_fps      = isset( $settings['max_fps'] ) ? (int) $settings['max_fps'] : 0;
+		$preset       = isset( $settings['encode_preset'] ) ? (string) $settings['encode_preset'] : 'balanced';
+		$remove_audio = ! empty( $settings['remove_audio'] );
+		$has_custom   = ( $max_fps > 0 || 'balanced' !== $preset || $remove_audio );
+		?>
+		<details class="svopt-advanced-details"<?php echo $has_custom ? ' open' : ''; ?>>
+			<summary class="svopt-advanced-summary">
+				<span class="svopt-advanced-summary-left">
+					<span class="svopt-advanced-chevron" aria-hidden="true"></span>
+					<span class="svopt-advanced-title"><?php esc_html_e( 'Advanced Encoding Settings', 'sidecar-video-optimizer' ); ?></span>
+					<span class="svopt-advanced-badge"><?php esc_html_e( 'For Advanced Users', 'sidecar-video-optimizer' ); ?></span>
+					<?php if ( $has_custom ) : ?>
+						<span class="svopt-advanced-active-badge"><?php esc_html_e( 'Custom settings active', 'sidecar-video-optimizer' ); ?></span>
+					<?php endif; ?>
+				</span>
+				<span class="svopt-advanced-summary-hint"><?php esc_html_e( 'Frame rate cap, encoder preset & silent video', 'sidecar-video-optimizer' ); ?></span>
+			</summary>
+			<div class="svopt-advanced-body">
+				<div class="svopt-advanced-notice">
+					<p>
+						<strong><?php esc_html_e( 'For Advanced Users Only:', 'sidecar-video-optimizer' ); ?></strong>
+						<?php esc_html_e( 'The standard settings above already produce fast, universally compatible H.264 MP4 videos across all browsers and mobile devices. Only change these options if you have specific frame-rate, encoding-speed, or silent-video requirements. Changes apply automatically to new uploads (and to existing videos when using Force Re-check or Clear Optimization History).', 'sidecar-video-optimizer' ); ?>
+					</p>
+				</div>
+				<table class="form-table" role="presentation">
+					<?php do_settings_fields( 'sidecar-video-optimizer-advanced', 'svopt_advanced_section' ); ?>
+				</table>
+			</div>
+		</details>
 		<?php
 	}
 
@@ -1412,48 +1511,14 @@ class SVOPT_Admin_Settings {
 	}
 
 	/**
-	 * Render the Deployment Mode radio selector with Local vs Remote bandwidth and architecture guidance.
-	 */
-	public function render_mode_field() {
-		$settings = svopt_get_settings();
-		$current  = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-		$name     = SVOPT_OPTION_KEY . '[mode]';
-		?>
-		<fieldset class="svopt-mode-list">
-			<label class="svopt-mode-option">
-				<input type="radio" name="<?php echo esc_attr( $name ); ?>" value="local" <?php checked( $current, 'local' ); ?> />
-				<span class="svopt-mode-copy">
-					<strong><?php esc_html_e( 'Local (Same server — Recommended when possible)', 'sidecar-video-optimizer' ); ?></strong>
-					<span class="description svopt-mode-desc">
-						<?php esc_html_e( 'WordPress and Docker run on the same server and share the uploads folder. Videos are processed directly on disk — fastest turnaround and zero extra bandwidth.', 'sidecar-video-optimizer' ); ?>
-					</span>
-				</span>
-			</label>
-
-			<label class="svopt-mode-option">
-				<input type="radio" name="<?php echo esc_attr( $name ); ?>" value="remote" <?php checked( $current, 'remote' ); ?> />
-				<span class="svopt-mode-copy">
-					<strong><?php esc_html_e( 'Remote (Separate server or shared hosting)', 'sidecar-video-optimizer' ); ?></strong>
-					<span class="description svopt-mode-desc">
-						<?php esc_html_e( 'Run the sidecar container on another server, VPS, or NAS with no open ports required. Each new video is downloaded once by the sidecar and the optimized MP4 is uploaded back in small chunks (already-optimal videos skip re-upload).', 'sidecar-video-optimizer' ); ?>
-					</span>
-				</span>
-			</label>
-		</fieldset>
-		<?php
-	}
-
-	/**
-	 * Render Worker Connection credentials and mode-tailored Docker Compose example for both Local and Remote modes.
+	 * Render Sidecar Connection credentials and unified Docker Compose snippet (Local & Remote).
 	 *
 	 * The shared secret value is rendered only once immediately after initial generation or regeneration.
 	 *
-	 * @param string $mode           Active operating mode ('local' or 'remote').
 	 * @param string $flashed_secret Newly generated secret to display once (or empty when already persisted).
 	 * @param bool   $has_secret     Whether a secret is currently configured.
 	 */
-	private function render_worker_connection_card( $mode, $flashed_secret, $has_secret ) {
-		$is_remote    = ( 'remote' === $mode );
+	private function render_worker_connection_card( $flashed_secret, $has_secret ) {
 		$site_url     = untrailingslashit( home_url() );
 		$is_http_site = ( 0 === stripos( $site_url, 'http://' ) );
 
@@ -1462,35 +1527,29 @@ class SVOPT_Admin_Settings {
 			. "    image: ghcr.io/erbros/sidecar-video-optimizer:latest\n"
 			. "    restart: unless-stopped\n"
 			. "    devices:\n"
-			. "      - /dev/dri:/dev/dri # Remove on CPU-only / ARM64 / NVIDIA-only hosts\n";
-
-		if ( ! $is_remote ) {
-			$compose .= "    volumes:\n"
-				. "      - /path/to/wp-content/uploads:/uploads\n";
-		}
-
-		$compose .= "    environment:\n"
-			. '      WP_URL: ' . $site_url . ( $is_remote ? '' : ' # Or internal Docker URL like http://wordpress' ) . "\n"
-			. "      WP_SECRET: \${WP_SECRET}\n";
+			. "      - /dev/dri:/dev/dri # Comment out if your server has no /dev/dri GPU folder\n"
+			. "    # Optional (same server as WordPress): uncomment \"volumes\" and \"WP_SITE_1_UPLOADS_DIR\"\n"
+			. "    # below so the container can read and write your uploads folder directly:\n"
+			. "    # volumes:\n"
+			. "    #   - /path/to/wp-content/uploads:/uploads/site1\n"
+			. "    environment:\n"
+			. '      WP_SITE_1_URL: ' . $site_url . " # Or internal Docker URL like http://wordpress\n"
+			. "      WP_SITE_1_SECRET: \${WP_SITE_1_SECRET}\n"
+			. "      # WP_SITE_1_UPLOADS_DIR: /uploads/site1 # Uncomment only when using \"volumes\" above\n";
 
 		if ( $is_http_site ) {
 			$compose .= "      ALLOW_INSECURE_HTTP: \"true\"\n";
-		} elseif ( ! $is_remote ) {
-			$compose .= "      # ALLOW_INSECURE_HTTP: \"true\" # Required if WP_URL uses http://\n";
 		} else {
-			$compose .= "      # ALLOW_INSECURE_HTTP: \"true\" # Only if WP_URL uses http:// on a private LAN/VPN\n";
+			$compose .= "      # ALLOW_INSECURE_HTTP: \"true\" # Uncomment if any site URL uses http:// instead of https://\n";
 		}
 
-		if ( $is_remote ) {
-			$compose .= "      # Optional extra WordPress sites sharing this sidecar:\n"
-				. "      # WP_SITE_1_URL: https://second-site.example\n"
-				. "      # WP_SITE_1_SECRET: \${WP_SITE_1_SECRET}\n";
-		}
+		$compose .= "      # Optional: connect more WordPress sites to this same container:\n"
+			. "      # WP_SITE_2_URL: https://second-site.example\n"
+			. "      # WP_SITE_2_SECRET: \${WP_SITE_2_SECRET}\n"
+			. "      # WP_SITE_2_UPLOADS_DIR: /uploads/site2 # Uncomment only if site 2 is also on this server (add a second volume above)\n";
 
 		$card_title = __( 'Sidecar Connection', 'sidecar-video-optimizer' );
-		$card_desc  = $is_remote
-			? __( 'Connect your remote sidecar container using the URL and secret below. Store WP_SECRET in a .env file or secrets manager rather than committing it to Git.', 'sidecar-video-optimizer' )
-			: __( 'Connect your sidecar container using the URL and secret below, with your WordPress uploads folder mounted at /uploads. If using an internal Docker HTTP URL like http://wordpress, set ALLOW_INSECURE_HTTP: "true" in Docker.', 'sidecar-video-optimizer' );
+		$card_desc  = __( 'Copy the URL, secret, and Docker Compose snippet below to connect your Docker sidecar container. The snippet works as-is from any server (Remote). If Docker runs on the same server as WordPress, uncomment the uploads folder lines for faster direct file access (Local). Keep your secret in a .env file rather than committing it to Git.', 'sidecar-video-optimizer' );
 		?>
 		<div class="card svopt-remote-card">
 			<h2 class="title"><?php echo esc_html( $card_title ); ?></h2>
@@ -1501,7 +1560,7 @@ class SVOPT_Admin_Settings {
 			<table class="form-table svopt-remote-table">
 				<tbody>
 					<tr>
-						<th scope="row"><label for="svopt-remote-url"><?php esc_html_e( 'WordPress URL (WP_URL)', 'sidecar-video-optimizer' ); ?></label></th>
+						<th scope="row"><label for="svopt-remote-url"><?php esc_html_e( 'WordPress URL (WP_SITE_N_URL)', 'sidecar-video-optimizer' ); ?></label></th>
 						<td>
 							<div class="svopt-secret-row">
 								<input type="text" id="svopt-remote-url" class="regular-text code" readonly value="<?php echo esc_attr( $site_url ); ?>" />
@@ -1510,7 +1569,7 @@ class SVOPT_Admin_Settings {
 						</td>
 					</tr>
 					<tr>
-						<th scope="row"><label for="svopt-remote-secret"><?php esc_html_e( 'Shared Secret (WP_SECRET)', 'sidecar-video-optimizer' ); ?></label></th>
+						<th scope="row"><label for="svopt-remote-secret"><?php esc_html_e( 'Shared Secret (WP_SITE_N_SECRET)', 'sidecar-video-optimizer' ); ?></label></th>
 						<td>
 							<?php if ( '' !== $flashed_secret ) : ?>
 								<div class="svopt-secret-once-notice">
@@ -1551,7 +1610,7 @@ class SVOPT_Admin_Settings {
 					<tr>
 						<th scope="row"><label for="svopt-remote-compose"><?php esc_html_e( 'Docker Compose Snippet', 'sidecar-video-optimizer' ); ?></label></th>
 						<td>
-							<textarea id="svopt-remote-compose" class="large-text code svopt-compose-snippet" rows="<?php echo $is_remote ? '12' : '11'; ?>" readonly><?php echo esc_textarea( $compose ); ?></textarea>
+							<textarea id="svopt-remote-compose" class="large-text code svopt-compose-snippet" rows="20" readonly><?php echo esc_textarea( $compose ); ?></textarea>
 							<p>
 								<button type="button" class="button svopt-copy-btn" data-svopt-copy-target="svopt-remote-compose"><?php esc_html_e( 'Copy Compose Snippet', 'sidecar-video-optimizer' ); ?></button>
 							</p>

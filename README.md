@@ -2,7 +2,7 @@
 
 Automatically convert uploaded WordPress videos into smaller, universally playable MP4 files and generate poster images — powered by your own Docker container instead of paid cloud APIs.
 
-> **Two parts work together:** You install the **WordPress plugin** (`plugin/`) and run the companion **Docker container** (`ghcr.io/erbros/sidecar-video-optimizer:latest`, available for both `linux/amd64` and `linux/arm64`). The container can run on the same server as WordPress or on a completely different server, NAS, or home computer.
+> **Two parts work together:** You install the **WordPress plugin** (`plugin/`) and run the companion **Docker container** (`ghcr.io/erbros/sidecar-video-optimizer:latest`, available for both `linux/amd64` and `linux/arm64`). One container can serve one or many WordPress sites in any mix of **Local** (direct file access on the same server) and **Remote** (over HTTPS) connections.
 
 - **Source & Issues:** <https://github.com/Erbros/sidecar-video-optimizer>
 - **Docker Image:** `ghcr.io/erbros/sidecar-video-optimizer:latest` (`linux/amd64` + `linux/arm64`)
@@ -11,82 +11,68 @@ Automatically convert uploaded WordPress videos into smaller, universally playab
 ## What It Does
 
 1. **Upload videos normally in WordPress** — works from the Media Library and directly inside the Gutenberg Video block (supports `.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`, `.avi`, and more).
-2. **Automatic optimization in the background** — the Docker container converts large, incompatible, or poorly compressed videos (such as iPhone HEVC `.mov` files or high-bitrate screen recordings) into web-friendly H.264 MP4s (`yuv420p`, BT.709 color, `+faststart`, stereo 48 kHz AAC audio) capped to your chosen resolution and bitrate.
+2. **Automatic optimization in the background** — the Docker container converts large, incompatible, or poorly compressed videos (such as iPhone HEVC `.mov` files or high-bitrate screen recordings) into web-friendly H.264 MP4s (`yuv420p`, BT.709 color, `+faststart`, stereo 48 kHz AAC audio) capped to your chosen resolution, bitrate, frame rate, and preset (plus optional silent mode).
 3. **Never wastes space or bandwidth** — already-optimal videos are approved without re-encoding (`fast_path`), and an automatic size guard ensures a re-encoded video never replaces a smaller original.
-4. **Automatic poster & featured images** — extracts a `-poster.jpg` thumbnail frame and optionally sets it as the post's Featured Image when unset.
+4. **Automatic poster & featured images** — extracts a `-poster.jpg` thumbnail frame, inherits the original video's date and author, and optionally sets it as the post's Featured Image when unset.
 5. **Live WordPress sync** — updates attachment metadata, refreshes video blocks automatically while you edit, shows optimization status and storage savings in the Media Library, and prevents stale browser caches with `?v=<size>-<mtime>`.
 
-## Two Ways to Run It
+## Connection Setup (Local & Remote in One Unified Config)
 
-### Option 1: Local Mode (Same Server — Recommended when possible)
+All WordPress connections are configured uniformly as numbered entries (`WP_SITE_1_*`, `WP_SITE_2_*`, …) in a single [docker-compose.example.yml](docker-compose.example.yml) — there is no special "primary" site and no separate Local/Remote mode toggle in WordPress Settings.
 
-WordPress and the sidecar container run on the same host and share the `wp-content/uploads` folder.
-
-- **Best when:** You self-host WordPress with Docker on the same machine.
-- **How it works:** The sidecar container reads and writes video/poster files directly in `/uploads` with **zero HTTP video transfer** and **zero internal state files** written to `wp-content/uploads/`.
-- **Benefit:** Fastest turnaround and zero hosting bandwidth consumption.
-
-**Quick start:**
-1. Install and activate the plugin in WordPress, open **Settings → Sidecar Video Optimizer** (defaults to **Local**), and copy the **WordPress URL (`WP_URL`)** and one-time **Shared Secret (`WP_SECRET`)**.
-2. Copy [docker-compose.example.yml](docker-compose.example.yml) to `docker-compose.yml`, put `WP_SECRET` in `.env`, and adjust `PUID`/`PGID` (default `33:33` for `www-data`). Remove the `devices` block if your host has no Intel/AMD GPU.
-3. If using an internal Docker HTTP URL such as `http://wordpress`, set `ALLOW_INSECURE_HTTP: "true"` in Docker.
-4. Start the stack with `docker compose up -d`. The status banner in WordPress will switch to **Sidecar Online** within a few seconds.
-
----
-
-### Option 2: Remote Mode (Separate Servers / Shared Hosting)
-
-WordPress runs anywhere (shared hosting, managed VPS, cloud server) and your sidecar container runs somewhere else (a home server, NAS, or separate GPU box).
-
-- **Best when:** Your web host doesn't let you run Docker or lacks CPU/GPU power for video encoding.
-- **No open ports required:** The sidecar container polls WordPress outward over HTTPS using replay-safe HMAC-SHA256 authentication.
-- **Smart bandwidth savings:** Before downloading an MP4 to a remote sidecar, WordPress inspects the MP4 headers in pure PHP. If the video was already optimized—or is already a compliant 8-bit H.264 MP4 at or below 80% of your max bitrate—the full video download and chunked re-upload are skipped (only a small HTTP byte-range read is used if a poster image is needed).
-- **One sidecar, multiple sites:** Connect additional WordPress sites with `WP_SITE_1_URL` / `WP_SITE_1_SECRET`, `WP_SITE_2_URL` / `WP_SITE_2_SECRET`, etc. (or `*_SECRET_FILE` for Docker Secrets).
+- **Remote connection (default — works from any server or web host, no open ports needed):** Only set `WP_SITE_<N>_URL` and `WP_SITE_<N>_SECRET`, and leave `volumes:` and `WP_SITE_<N>_UPLOADS_DIR` commented out. The container polls WordPress outward over HTTPS with replay-safe HMAC-SHA256 authentication, uses a pure-PHP MP4 pre-check to skip redundant transfers, and uploads finished videos in small chunks.
+- **Local connection (same server — faster, direct file access):** Uncomment `volumes:` and `WP_SITE_<N>_UPLOADS_DIR` (e.g., `/uploads/site1`) and point the volume to that site's `wp-content/uploads` folder. Multiple Local WordPress sites on the same Docker host can share one sidecar container by mounting each site to its own separate container path (`/uploads/site1`, `/uploads/site2`, …).
+- **Built-in multi-site safety checks:** The sidecar automatically rejects duplicate URLs, overlapping/nested `UPLOADS_DIR` paths, duplicate host mounts (matching device/inode), duplicate connections hitting the same WordPress installation (`site_id`), and cross-wired Local upload folders (verifying file size and leading 4 KB SHA-256 before touching any local file).
+- **Readable logs:** Container logs automatically label each site using WordPress's own configured Site Address domain (e.g. `[ostbyen.skoleavis.org]`) rather than internal Docker hostnames like `wordpress`.
 
 **Quick start:**
-1. Install and activate the plugin in WordPress, open **Settings → Sidecar Video Optimizer**, and set **Deployment Mode** to **Remote**.
-2. Copy the **WordPress URL (`WP_URL`)**, **Shared Secret (`WP_SECRET`)**, and ready-made Compose snippet shown on the settings page (see also [docker-compose.remote.example.yml](docker-compose.remote.example.yml)).
-3. Start the sidecar container on your Docker host. It follows WordPress's Operating Mode automatically and will appear as **Sidecar Online** within ~45 seconds.
+1. Install and activate the plugin in WordPress, open **Settings → Sidecar Video Optimizer**, and copy the **WordPress URL**, one-time **Shared Secret**, and **Docker Compose Snippet** (or copy [docker-compose.example.yml](docker-compose.example.yml) to `docker-compose.yml`).
+2. Put `WP_SITE_1_SECRET` (and any additional `WP_SITE_N_SECRET` values) in a `.env` file. Out of the box, the config works right away from any server (Remote). If Docker runs on the same server as WordPress and you want faster direct file access (Local), uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR` and set your uploads path.
+3. If any `WP_SITE_N_URL` uses plain `http://` (e.g. internal Docker network `http://wordpress`), uncomment `ALLOW_INSECURE_HTTP: "true"`.
+4. Start the container with `docker compose up -d`. Each site's dashboard banner will switch to **Sidecar Online** and automatically display **Local** or **Remote**.
 
 ## Hardware Acceleration (Optional)
 
-- **Intel Quick Sync & AMD Radeon (VAAPI):** Pass `/dev/dri:/dev/dri` in `docker-compose.yml` (`ENABLE_VAAPI=true`). No `privileged: true` is required — the entrypoint automatically adds the container user to the render device group before dropping root privileges. On Intel and AMD GPUs, Mesa/iHD/VAAPI is detected automatically; if a codec isn't supported for hardware decode (such as AV1 or ProRes), it seamlessly falls back to software decode + VAAPI encode or `libx264` CPU encoding.
-- **NVIDIA GPUs (NVENC):** Install the NVIDIA Container Toolkit on the host and expose your GPU (`gpus: all` or `NVIDIA_VISIBLE_DEVICES=all` with `ENABLE_NVENC=auto` or `"true"`). The sidecar automatically uses `h264_nvenc` with preset `p4` and falls back to VAAPI or `libx264` CPU on failure.
-- **ARM64 / CPU-only hosts:** Omit GPU devices (`ENABLE_VAAPI=false`, `ENABLE_NVENC=auto`). The container uses `libx264` CPU encoding automatically.
+- **Intel Quick Sync & AMD Radeon (VAAPI):** Pass `/dev/dri:/dev/dri` in `docker-compose.yml` (`ENABLE_VAAPI=true` and `VAAPI_DEVICE=/dev/dri/renderD128` are already the built-in defaults). No `privileged: true` is required — the entrypoint automatically adds the container user to the render device group before dropping root privileges. On Intel and AMD GPUs, Mesa/iHD/VAAPI is detected automatically; if a codec isn't supported for hardware decode (such as AV1 or ProRes), it seamlessly falls back to software decode + VAAPI encode or `libx264` CPU encoding.
+- **NVIDIA GPUs (NVENC):** Install the NVIDIA Container Toolkit on the host and expose your GPU (`gpus: all` or `NVIDIA_VISIBLE_DEVICES=all`; `ENABLE_NVENC=auto` is already the default). The sidecar automatically uses `h264_nvenc` with preset `p4` and falls back to VAAPI or `libx264` CPU on failure.
+- **ARM64 / CPU-only hosts:** Comment out or remove the `devices:` block — no environment variable changes needed. The container detects that no GPU is attached and uses `libx264` CPU encoding automatically.
 
 ## Environment Variables
 
-Operating Mode (Local vs. Remote) as well as all video resolution, bitrate, quality (CRF/QP), audio bitrate, allowed format, and poster generation options are configured exclusively in WordPress (**Settings → Sidecar Video Optimizer**) and fetched automatically by the container over the authenticated REST API.
+All video resolution, bitrate, quality (CRF/QP), frame rate, encoding preset, audio bitrate / silent mode, allowed format, and poster generation options are configured per site in WordPress (**Settings → Sidecar Video Optimizer**) and fetched automatically by the container over the authenticated REST API.
 
-The container only accepts the minimal infrastructure, hardware, and WordPress connection variables below:
+The container only accepts the minimal infrastructure, hardware, and site connection variables below:
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `WP_URL` / `WP_SECRET` | `""` | WordPress site URL and shared 256-bit HMAC secret (required; also supports `WP_SECRET_FILE`). |
-| `WP_SITE_N_URL` / `WP_SITE_N_SECRET` | `""` | Additional Remote Mode WordPress sites sharing this sidecar (`WP_SITE_1_URL`, etc.; also supports `*_SECRET_FILE`). |
+| `WP_SITE_N_URL` | `""` | WordPress site URL for connection `N` (`1`, `2`, `3`, …; required). |
+| `WP_SITE_N_SECRET` | `""` | Shared 256-bit HMAC secret for connection `N` (required; also supports `WP_SITE_N_SECRET_FILE`). |
+| `WP_SITE_N_UPLOADS_DIR` | `""` | Optional container path where site `N`'s `wp-content/uploads` folder is mounted (e.g. `/uploads/site1`). Set together with `volumes:` for faster **Local** direct file access on the same server; leave unset for **Remote** mode. |
 | `ALLOW_INSECURE_HTTP` | `false` | Allow plain `http://` for internal Docker networks (e.g. `http://wordpress`), private LAN, or VPN tunnels without TLS. |
 | `WORKER_ID` | `""` | Optional sidecar label shown in logs and WordPress status. |
-| `PUID` / `PGID` | `33` / `33` | UID/GID matching WordPress uploads ownership (`www-data` is `33:33`). |
+| `PUID` / `PGID` | `33` / `33` | UID/GID matching Local WordPress uploads ownership (`www-data` is `33:33`). |
 | `ENABLE_VAAPI` | `true` | Allow Intel / AMD VAAPI hardware acceleration when `/dev/dri` is mounted. |
-| `VAAPI_DEVICE` | `/dev/dri/renderD128` | Render node path for VAAPI encoding. |
+| `VAAPI_DEVICE` | `/dev/dri/renderD128` | Render node path for VAAPI encoding (first GPU on Linux; use `/dev/dri/renderD129` on multi-GPU hosts). |
 | `ENABLE_NVENC` | `auto` | `auto` (use when NVIDIA GPU is exposed), `true`, or `false` for `h264_nvenc`. |
-| `CPU_CORES` | `""` | Optional `taskset -c` core pinning (e.g. `0,1`). |
-| `NICE_LEVEL` | `19` | Process `nice` priority for background encoding. |
+| `CPU_CORES` | `""` | Optional `taskset -c` core pinning (e.g. `0,1` or `0-3`). |
+| `NICE_LEVEL` | `19` | Process `nice` priority for background encoding (`0`–`19`). |
 | `LOG_LEVEL` | `info` | Logging verbosity (`info` or `debug`). |
+
+> **Upgrading from v3.x:** `WP_URL` and `WP_SECRET` were removed in v4.0.0. Rename them to `WP_SITE_1_URL` and `WP_SITE_1_SECRET`, and for Local connections add `WP_SITE_1_UPLOADS_DIR: /uploads/site1` (matching your mounted volume). Update both the WordPress plugin and the Docker image to `4.0.0`.
 
 ## Troubleshooting
 
 - **WP-CLI Commands:**
-  - `wp svopt status` (`--format=table|json|yaml`) — Inspect sidecar status, version, GPU acceleration label, queue counts, and storage savings.
+  - `wp svopt status` (`--format=table|json|yaml`) — Inspect sidecar status, detected Local/Remote connection mode, version, GPU acceleration label, queue counts, and storage savings.
   - `wp svopt scan` (`--requeue-failed`) — Queue all unprocessed Media Library videos for the sidecar.
   - `wp svopt sync` — Run queue housekeeping (prune expired nonces, old completed jobs, and stale remote upload staging directories).
   - `wp svopt retry-failed` — Reset failed jobs back to pending so the sidecar retries them.
 - **Re-uploading a deleted video:** Every new upload creates a fresh database job automatically in both Local and Remote modes. Already-optimized (`wp-optimized`) MP4s within your current resolution and bitrate limits are fast-pathed automatically without re-encoding.
-- **Protecting Remote Mode temporary staging on Nginx:** Local Mode writes zero internal files inside `wp-content/uploads/`. In Remote Mode, temporary upload chunks are staged briefly under `wp-content/uploads/sidecar-video-optimizer/staging/` using unguessable 128-bit directory names, opaque `.tmp` filenames, and Apache `.htaccess`/`index.php` deny rules. If you run Remote Mode behind Nginx, add this extra defense-in-depth block inside your `server {}` configuration:
+- **Protecting Remote Mode temporary staging on Nginx:** Local connections write zero internal files inside `wp-content/uploads/`. For Remote connections, temporary upload chunks are staged briefly under `wp-content/uploads/sidecar-video-optimizer/staging/` using unguessable 128-bit directory names, opaque `.tmp` filenames, and Apache `.htaccess`/`index.php` deny rules. If you run Remote connections behind Nginx, add this extra defense-in-depth block inside your `server {}` configuration:
   ```nginx
   location ^~ /wp-content/uploads/sidecar-video-optimizer/ {
       deny all;
       return 403;
   }
   ```
-- **Container offline during an upload:** WordPress uploads never fail if the container is down. Jobs stay safely queued in WordPress's database table (`wp_svopt_jobs`) in both Local and Remote modes and are claimed automatically as soon as the container reconnects.
+- **Container offline during an upload:** WordPress uploads never fail if the container is down. Uploaded non-MP4 files keep their native extension and preview immediately in the Gutenberg Video block while waiting in WordPress's database job queue (`wp_svopt_jobs`), and are claimed automatically as soon as the container reconnects.

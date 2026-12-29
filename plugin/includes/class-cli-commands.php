@@ -81,7 +81,7 @@ class SVOPT_CLI_Commands {
 		$rows = array(
 			array(
 				'metric' => 'mode',
-				'value'  => ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local',
+				'value'  => ! empty( $sidecar['mode'] ) ? (string) $sidecar['mode'] : 'not_connected',
 			),
 			array(
 				'metric' => 'enabled',

@@ -3,7 +3,6 @@ set -euo pipefail
 
 PUID="${PUID:-33}"
 PGID="${PGID:-33}"
-UPLOADS_DIR="/uploads"
 WORK_DIR="/tmp/svopt-work"
 VAAPI_DEVICE="${VAAPI_DEVICE:-/dev/dri/renderD128}"
 
@@ -13,6 +12,21 @@ log_info() {
 
 log_warn() {
     echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] [WARN] [entrypoint] $*" >&2
+}
+
+collect_mounted_uploads_dirs() {
+    local var_name=""
+    local site_dir=""
+    for var_name in "${!WP_SITE_@}"; do
+        case "$var_name" in
+            WP_SITE_*_UPLOADS_DIR)
+                site_dir="${!var_name}"
+                if [ -n "$site_dir" ] && [ -d "$site_dir" ]; then
+                    printf '%s\n' "$site_dir"
+                fi
+                ;;
+        esac
+    done
 }
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -64,17 +78,18 @@ if [ "$(id -u)" -eq 0 ]; then
         log_warn "WORK_DIR $WORK_DIR is not writable by UID=$PUID GID=$PGID; check permissions."
     fi
 
-    # Only check /uploads permissions when a volume is mounted; do not create an empty /uploads dir.
-    if [ -d "$UPLOADS_DIR" ]; then
-        if ! gosu "$RUN_USER" test -w "$UPLOADS_DIR"; then
-            log_info "$UPLOADS_DIR is not writable by $RUN_USER ($PUID:$PGID); adjusting directory ownership..."
-            chown "$PUID:$PGID" "$UPLOADS_DIR" || true
+    # Only check permissions for configured WP_SITE_*_UPLOADS_DIR paths that are mounted; never create missing mounts.
+    while IFS= read -r site_dir; do
+        [ -n "$site_dir" ] || continue
+        if ! gosu "$RUN_USER" test -w "$site_dir"; then
+            log_info "$site_dir is not writable by $RUN_USER ($PUID:$PGID); adjusting directory ownership..."
+            chown "$PUID:$PGID" "$site_dir" || true
         fi
 
-        if ! gosu "$RUN_USER" test -w "$UPLOADS_DIR"; then
-            log_warn "$UPLOADS_DIR is still not writable by UID=$PUID GID=$PGID; check host/volume permissions."
+        if ! gosu "$RUN_USER" test -w "$site_dir"; then
+            log_warn "$site_dir is still not writable by UID=$PUID GID=$PGID; check host/volume permissions."
         fi
-    fi
+    done < <(collect_mounted_uploads_dirs)
 
     log_info "Dropping privileges to $RUN_USER ($PUID:$PGID)"
     if [ $# -eq 0 ] || [ "$1" = "/usr/local/bin/watch-videos.sh" ]; then
@@ -89,9 +104,12 @@ else
     if [ ! -w "$WORK_DIR" ]; then
         log_warn "WORK_DIR $WORK_DIR is not writable by UID=$(id -u) GID=$(id -g)."
     fi
-    if [ -d "$UPLOADS_DIR" ] && [ ! -w "$UPLOADS_DIR" ]; then
-        log_warn "$UPLOADS_DIR is not writable by UID=$(id -u) GID=$(id -g)."
-    fi
+    while IFS= read -r site_dir; do
+        [ -n "$site_dir" ] || continue
+        if [ ! -w "$site_dir" ]; then
+            log_warn "$site_dir is not writable by UID=$(id -u) GID=$(id -g)."
+        fi
+    done < <(collect_mounted_uploads_dirs)
     if [ $# -eq 0 ] || [ "$1" = "/usr/local/bin/watch-videos.sh" ]; then
         exec python3 /usr/local/bin/remote-worker.py
     fi

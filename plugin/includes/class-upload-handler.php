@@ -368,7 +368,8 @@ class SVOPT_Upload_Handler {
 		$rel_path = ltrim( str_replace( '\\', '/', (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) ), '/' );
 		$abs_path = svopt_resolve_upload_path( $rel_path, true );
 
-		$is_remote = ( 'remote' === ( $settings['mode'] ?? 'local' ) );
+		$sidecar   = $this->meta_sync ? $this->meta_sync->get_sidecar_status() : array();
+		$is_remote = ( ! empty( $sidecar['online'] ) && 'remote' === ( $sidecar['mode'] ?? '' ) );
 		if ( $is_remote && '' !== $abs_path && file_exists( $abs_path ) ) {
 			$precheck = self::evaluate_remote_precheck( $abs_path, $settings );
 			$can_fast = ! empty( $precheck['skip'] );
@@ -469,6 +470,12 @@ class SVOPT_Upload_Handler {
 		$max_h      = ( $height > $width ) ? $long_edge : $short_edge;
 
 		$max_bitrate = max( 500000, (int) ( $settings['max_bitrate'] ?? 6000000 ) );
+		$max_fps     = max( 0, (int) ( $settings['max_fps'] ?? 0 ) );
+		$remove_audio = ! empty( $settings['remove_audio'] );
+		$fps_val     = (float) ( $info['fps'] ?? 0.0 );
+		$fps_fits    = ( $max_fps <= 0 ) || ( $fps_val > 0.0 && $fps_val <= ( (float) $max_fps + 0.5 ) );
+		$audio_fits  = ( ! $remove_audio ) || empty( $info['has_audio'] );
+
 		// PHP only knows total container bitrate (filesize * 8 / duration), so allow only
 		// the configured audio track bitrate (when audio is present) plus small MP4 mux overhead.
 		$audio_kbps  = ! empty( $info['has_audio'] )
@@ -479,7 +486,7 @@ class SVOPT_Upload_Handler {
 		if ( ! empty( $info['has_optimized_tag'] ) ) {
 			$dims_fit  = ( $width > 0 && $height > 0 && $width <= $max_w && $height <= $max_h );
 			$rate_fits = ( $bitrate_bps <= 0 || $bitrate_bps <= $tag_cap_bps );
-			if ( $dims_fit && $rate_fits ) {
+			if ( $dims_fit && $rate_fits && $fps_fits && $audio_fits ) {
 				return array(
 					'skip'   => true,
 					'reason' => 'wp_optimized_tag',
@@ -502,7 +509,9 @@ class SVOPT_Upload_Handler {
 			empty( $info['full_range_color'] ) &&
 			$width > 0 && $height > 0 &&
 			0 === ( $width % 2 ) && 0 === ( $height % 2 ) &&
-			$width <= $max_w && $height <= $max_h
+			$width <= $max_w && $height <= $max_h &&
+			$fps_fits &&
+			$audio_fits
 		);
 
 		if ( $compatible && ! empty( $info['has_audio'] ) ) {
@@ -546,6 +555,7 @@ class SVOPT_Upload_Handler {
 			'has_optimized_tag' => false,
 			'filesize'          => 0,
 			'duration'          => 0.0,
+			'fps'               => 0.0,
 			'bitrate_bps'       => 0,
 			'width'             => 0,
 			'height'            => 0,
@@ -682,10 +692,12 @@ class SVOPT_Upload_Handler {
 	 * @param array<string, mixed> $info       Aggregated MP4 info array (by reference).
 	 */
 	private static function inspect_mp4_trak( $handle, $trak_start, $trak_end, &$info ) {
-		$trak_rotated = false;
-		$handler_type = '';
-		$stsd_box     = null;
-		$pos          = $trak_start;
+		$trak_rotated  = false;
+		$trak_duration = 0.0;
+		$handler_type  = '';
+		$stsd_box      = null;
+		$stsz_box      = null;
+		$pos           = $trak_start;
 
 		for ( $i = 0; $i < 32 && $pos + 8 <= $trak_end; $i++ ) {
 			$box = self::read_mp4_box_header( $handle, $pos, $trak_end );
@@ -719,7 +731,24 @@ class SVOPT_Upload_Handler {
 					if ( ! $mbox ) {
 						break;
 					}
-					if ( 'hdlr' === $mbox['type'] ) {
+					if ( 'mdhd' === $mbox['type'] ) {
+						$mdhd = self::read_mp4_box_payload_slice( $handle, $mbox, 36 );
+						if ( strlen( $mdhd ) >= 20 ) {
+							$ver = ord( $mdhd[0] );
+							if ( 0 === $ver ) {
+								$parts = unpack( 'Nts/Ndur', substr( $mdhd, 12, 8 ) );
+								if ( is_array( $parts ) && (int) $parts['ts'] > 0 ) {
+									$trak_duration = (float) $parts['dur'] / (float) $parts['ts'];
+								}
+							} elseif ( 1 === $ver && strlen( $mdhd ) >= 32 ) {
+								$parts = unpack( 'Nts/Nhi/Nlo', substr( $mdhd, 20, 12 ) );
+								if ( is_array( $parts ) && (int) $parts['ts'] > 0 ) {
+									$dur           = ( (float) $parts['hi'] * 4294967296.0 ) + (float) $parts['lo'];
+									$trak_duration = $dur / (float) $parts['ts'];
+								}
+							}
+						}
+					} elseif ( 'hdlr' === $mbox['type'] ) {
 						$hdlr = self::read_mp4_box_payload_slice( $handle, $mbox, 24 );
 						if ( strlen( $hdlr ) >= 12 ) {
 							$handler_type = substr( $hdlr, 8, 4 );
@@ -742,6 +771,10 @@ class SVOPT_Upload_Handler {
 									}
 									if ( 'stsd' === $sbox['type'] ) {
 										$stsd_box = $sbox;
+									} elseif ( 'stsz' === $sbox['type'] ) {
+										$stsz_box = $sbox;
+									}
+									if ( $stsd_box && $stsz_box ) {
 										break;
 									}
 									$stbl_pos = $sbox['end'];
@@ -799,6 +832,17 @@ class SVOPT_Upload_Handler {
 					}
 				}
 				$sub_pos += $ssize;
+			}
+			if ( $stsz_box ) {
+				$stsz = self::read_mp4_box_payload_slice( $handle, $stsz_box, 12 );
+				if ( strlen( $stsz ) >= 12 ) {
+					$sc_parts     = unpack( 'Ncount', substr( $stsz, 8, 4 ) );
+					$sample_count = is_array( $sc_parts ) ? (int) $sc_parts['count'] : 0;
+					$eff_dur      = $trak_duration > 0.0 ? $trak_duration : (float) $info['duration'];
+					if ( $sample_count > 0 && $eff_dur > 0.0 ) {
+						$info['fps'] = round( (float) $sample_count / $eff_dur, 3 );
+					}
+				}
 			}
 		} elseif ( 'soun' === $handler_type && ! $info['has_audio'] ) {
 			$info['has_audio']   = true;

@@ -113,7 +113,7 @@
 		msg.className = 'svopt-inline-confirm-text';
 		if ( mode === 'recheck' ) {
 			msg.textContent = __(
-				'Re-check against current settings? Only re-encodes if this video exceeds your current resolution or bitrate limits.',
+				'Re-check against current settings? Only re-processes if this video exceeds your current resolution, bitrate, frame-rate, or audio settings.',
 				'sidecar-video-optimizer'
 			);
 		} else if ( ext && ext !== 'mp4' ) {
@@ -395,8 +395,26 @@
 		}
 
 		var isRemote = sidecar.mode === 'remote';
+		var isLocal = sidecar.mode === 'local';
+		var workerUploadsDir = sidecar.worker_uploads_dir ? String( sidecar.worker_uploads_dir ) : '';
 		var state = sanitizeClassToken( sidecar.state || 'offline', 'offline' );
 		banner.className = 'svopt-live-banner svopt-state-' + state;
+
+		var modeLabel;
+		if ( isLocal ) {
+			modeLabel = workerUploadsDir
+				? sprintf(
+						/* translators: %s: container uploads mount path */
+						__( 'Local (%s)', 'sidecar-video-optimizer' ),
+						workerUploadsDir
+				  )
+				: __( 'Local', 'sidecar-video-optimizer' );
+		} else if ( isRemote ) {
+			modeLabel = __( 'Remote', 'sidecar-video-optimizer' );
+		} else {
+			modeLabel = __( 'Not connected yet', 'sidecar-video-optimizer' );
+		}
+		setText( 'svopt-row-mode', modeLabel );
 
 		var encoder = sidecar.hw_accel_label
 			? String( sidecar.hw_accel_label )
@@ -431,27 +449,16 @@
 				? __( 'Connected · Optimizing videos remotely', 'sidecar-video-optimizer' )
 				: __( 'Connected · Optimizing videos locally', 'sidecar-video-optimizer' );
 		} else if ( typeof sidecar.heartbeat_age === 'number' ) {
-			subline = isRemote
-				? sprintf(
-						/* translators: %s: elapsed time since sidecar container was last seen */
-						__( 'Last seen %s ago — ensure the sidecar container is running with WP_URL and WP_SECRET.', 'sidecar-video-optimizer' ),
-						formatElapsed( sidecar.heartbeat_age )
-				  )
-				: sprintf(
-						/* translators: %s: elapsed time since sidecar container was last seen */
-						__( 'Last seen %s ago — ensure the sidecar container is running with WP_URL, WP_SECRET, and the shared /uploads volume.', 'sidecar-video-optimizer' ),
-						formatElapsed( sidecar.heartbeat_age )
-				  );
+			subline = sprintf(
+				/* translators: %s: elapsed time since sidecar container was last seen */
+				__( 'Last seen %s ago — ensure the sidecar container is running (see connection details below).', 'sidecar-video-optimizer' ),
+				formatElapsed( sidecar.heartbeat_age )
+			);
 		} else {
-			subline = isRemote
-				? __(
-						'Start your Docker sidecar with WP_URL and WP_SECRET (see connection details below).',
-						'sidecar-video-optimizer'
-				  )
-				: __(
-						'Start your Docker sidecar with WP_URL, WP_SECRET, and the shared /uploads volume (see connection details below).',
-						'sidecar-video-optimizer'
-				  );
+			subline = __(
+				'Start your Docker sidecar with WP_SITE_1_URL and WP_SITE_1_SECRET (see connection details below).',
+				'sidecar-video-optimizer'
+			);
 		}
 		setText( 'svopt-status-subline', subline );
 
@@ -460,9 +467,13 @@
 			var uploadsP = uploadsBox.querySelector( 'p' );
 			if ( sidecar.uploads_missing ) {
 				if ( uploadsP ) {
-					uploadsP.textContent = __(
-						'WordPress is set to Local mode, but the connected sidecar container does not have /uploads mounted (or this is a secondary site). Mount wp-content/uploads:/uploads in Docker or switch Operating Mode to Remote below.',
-						'sidecar-video-optimizer'
+					uploadsP.textContent = sprintf(
+						/* translators: %s: configured container uploads directory path */
+						__(
+							'WP_SITE_N_UPLOADS_DIR (%s) is set in Docker, but that folder is not mounted inside the container. Uncomment and set the matching "volumes:" line in docker-compose.yml, or comment out WP_SITE_N_UPLOADS_DIR to connect remotely.',
+							'sidecar-video-optimizer'
+						),
+						workerUploadsDir || '/uploads/site1'
 					);
 				}
 				uploadsBox.hidden = false;
@@ -687,8 +698,16 @@
 		}
 
 		var audioSelect = byId( 'svopt_audio_bitrate' );
+		var removeAudioCheckbox = byId( 'svopt_remove_audio' );
+
+		function isAudioRemoved() {
+			return !! ( removeAudioCheckbox && removeAudioCheckbox.checked );
+		}
 
 		function getAudioKbps() {
+			if ( isAudioRemoved() ) {
+				return 0;
+			}
 			if ( ! audioSelect ) {
 				return 128;
 			}
@@ -715,17 +734,29 @@
 				clamped = Math.min( maxVal, clamped );
 			}
 
+			var audioRemoved = isAudioRemoved();
 			var audioKbps = getAudioKbps();
 			var estMb = ( ( clamped * 1000 + audioKbps ) * 60 ) / 8000;
-			setText(
-				targetId,
-				sprintf(
-					/* translators: 1: estimated size in MB, 2: audio bitrate in kbps */
-					__( 'Est. max ~%1$s MB / 1 min video (incl. %2$d kbps audio)', 'sidecar-video-optimizer' ),
-					estMb.toFixed( 1 ),
-					audioKbps
-				)
-			);
+			if ( audioRemoved ) {
+				setText(
+					targetId,
+					sprintf(
+						/* translators: %s: estimated size in MB */
+						__( 'Est. max ~%s MB / 1 min video (silent — audio stripped)', 'sidecar-video-optimizer' ),
+						estMb.toFixed( 1 )
+					)
+				);
+			} else {
+				setText(
+					targetId,
+					sprintf(
+						/* translators: 1: estimated size in MB, 2: audio bitrate in kbps */
+						__( 'Est. max ~%1$s MB / 1 min video (incl. %2$d kbps audio)', 'sidecar-video-optimizer' ),
+						estMb.toFixed( 1 ),
+						audioKbps
+					)
+				);
+			}
 		}
 
 		Array.prototype.forEach.call( inputs, function ( input ) {
@@ -767,6 +798,12 @@
 
 		if ( audioSelect ) {
 			audioSelect.addEventListener( 'change', function () {
+				Array.prototype.forEach.call( inputs, updateEstimate );
+			} );
+		}
+
+		if ( removeAudioCheckbox ) {
+			removeAudioCheckbox.addEventListener( 'change', function () {
 				Array.prototype.forEach.call( inputs, updateEstimate );
 			} );
 		}

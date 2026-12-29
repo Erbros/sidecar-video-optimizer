@@ -320,6 +320,9 @@ class SVOPT_Remote_API {
 			'vaapi_qp'                => (int) ( $settings['vaapi_qp'] ?? 24 ),
 			'prefer_vaapi'            => ! empty( $settings['prefer_vaapi'] ),
 			'audio_bitrate'           => (string) ( $settings['audio_bitrate'] ?? '128k' ),
+			'max_fps'                 => (int) ( $settings['max_fps'] ?? 0 ),
+			'encode_preset'           => (string) ( $settings['encode_preset'] ?? 'balanced' ),
+			'remove_audio'            => ! empty( $settings['remove_audio'] ),
 			'allowed_extensions'      => svopt_get_enabled_video_extensions( $settings ),
 			'generate_poster'         => ! empty( $settings['generate_poster'] ),
 			'poster_position_percent' => (int) ( $settings['poster_position_percent'] ?? 25 ),
@@ -344,19 +347,153 @@ class SVOPT_Remote_API {
 	}
 
 	/**
-	 * Handle worker heartbeat and return current site mode, settings, and pending count.
+	 * Build a stable, non-sensitive identifier for this WordPress installation so multi-site
+	 * sidecar containers can detect duplicate connections pointing at the same site via different URLs.
+	 *
+	 * @return string 16-character hex identifier (or empty string if secret not configured).
+	 */
+	public static function get_site_id() {
+		global $wpdb;
+
+		$secret = self::get_secret();
+		if ( '' === $secret ) {
+			return '';
+		}
+
+		$home   = function_exists( 'home_url' ) ? untrailingslashit( (string) home_url() ) : '';
+		$prefix = ( isset( $wpdb ) && is_object( $wpdb ) && isset( $wpdb->prefix ) ) ? (string) $wpdb->prefix : '';
+
+		return substr( hash_hmac( 'sha256', 'svopt-site-id-v4|' . $home . '|' . $prefix, $secret ), 0, 16 );
+	}
+
+	/**
+	 * Build a clean domain label from WordPress's configured Site Address (home_url) for sidecar logs.
+	 *
+	 * @return string Sanitized host[:port][/path] label, or empty string if unavailable.
+	 */
+	public static function get_site_domain_label() {
+		if ( ! function_exists( 'home_url' ) || ! function_exists( 'wp_parse_url' ) ) {
+			return '';
+		}
+
+		$home   = (string) home_url();
+		$parsed = wp_parse_url( $home );
+		if ( ! is_array( $parsed ) || empty( $parsed['host'] ) ) {
+			return '';
+		}
+
+		$label = strtolower( (string) $parsed['host'] );
+		if ( ! empty( $parsed['port'] ) ) {
+			$port = (int) $parsed['port'];
+			if ( 80 !== $port && 443 !== $port && $port > 0 ) {
+				$label .= ':' . $port;
+			}
+		}
+
+		if ( ! empty( $parsed['path'] ) ) {
+			$path = trim( (string) $parsed['path'], '/' );
+			if ( '' !== $path ) {
+				$label .= '/' . $path;
+			}
+		}
+
+		$clean = (string) preg_replace( '/[^a-zA-Z0-9._:\/-]/', '', $label );
+		return substr( trim( $clean, '/' ), 0, 80 );
+	}
+
+	/**
+	 * Compute SHA-256 of the first max_bytes of a local file so Local Mode sidecars can verify
+	 * they mounted the exact uploads directory belonging to this WordPress installation.
+	 *
+	 * @param string $abs_path  Absolute path to the file.
+	 * @param int    $max_bytes Number of leading bytes to hash (default 4096).
+	 * @return string Lowercase hex SHA-256 digest or empty string on error.
+	 */
+	private static function compute_file_head_sha256( $abs_path, $max_bytes = 4096 ) {
+		if ( '' === $abs_path || ! is_readable( $abs_path ) ) {
+			return '';
+		}
+
+		// Bounded 4 KB header read for local mount verification; WP_Filesystem::get_contents() would load entire multi-GB videos.
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+		$handle = fopen( $abs_path, 'rb' );
+		if ( ! $handle ) {
+			return '';
+		}
+
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
+		$head = fread( $handle, max( 1, (int) $max_bytes ) );
+		// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+		fclose( $handle );
+
+		if ( ! is_string( $head ) ) {
+			return '';
+		}
+
+		return hash( 'sha256', $head );
+	}
+
+	/**
+	 * Resolve the active transfer mode ('local' or 'remote') for a given job ID.
+	 *
+	 * @param int $job_id Job ID.
+	 * @return string 'local' or 'remote'.
+	 */
+	private function get_effective_job_mode( $job_id = 0 ) {
+		$status = get_option( self::STATUS_OPTION, array() );
+		if ( is_array( $status ) ) {
+			if ( $job_id > 0 && isset( $status['job_modes'][ (int) $job_id ] ) ) {
+				$job_mode = sanitize_key( (string) $status['job_modes'][ (int) $job_id ] );
+				if ( in_array( $job_mode, array( 'local', 'remote' ), true ) ) {
+					return $job_mode;
+				}
+			}
+			if ( isset( $status['mode'] ) ) {
+				$mode = sanitize_key( (string) $status['mode'] );
+				if ( in_array( $mode, array( 'local', 'remote' ), true ) ) {
+					return $mode;
+				}
+			}
+		}
+
+		return 'remote';
+	}
+
+	/**
+	 * Remove a finished job's mode entry from the persisted job_modes map.
+	 *
+	 * @param int $job_id Finished job ID.
+	 * @return array<int, string>
+	 */
+	private function pop_job_mode_map( $job_id ) {
+		$status    = get_option( self::STATUS_OPTION, array() );
+		$job_modes = ( is_array( $status ) && isset( $status['job_modes'] ) && is_array( $status['job_modes'] ) )
+			? $status['job_modes']
+			: array();
+		unset( $job_modes[ (int) $job_id ] );
+		return $job_modes;
+	}
+
+	/**
+	 * Handle worker heartbeat and return current site settings, identity, and pending count.
 	 *
 	 * @param WP_REST_Request $request REST request.
 	 * @return WP_REST_Response
 	 */
 	public function handle_heartbeat( WP_REST_Request $request ) {
-		$params      = $request->get_json_params();
-		$params      = is_array( $params ) ? $params : array();
-		$settings        = svopt_get_settings();
-		$mode            = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
-		$worker_id       = $this->get_worker_id( $request );
-		$uploads_mounted = array_key_exists( 'uploads_mounted', $params ) ? ! empty( $params['uploads_mounted'] ) : null;
-		$raw_state       = isset( $params['state'] ) ? sanitize_key( (string) $params['state'] ) : 'idle';
+		$params             = $request->get_json_params();
+		$params             = is_array( $params ) ? $params : array();
+		$settings           = svopt_get_settings();
+		$worker_id          = $this->get_worker_id( $request );
+		$uploads_mounted    = ( array_key_exists( 'uploads_mounted', $params ) && null !== $params['uploads_mounted'] )
+			? (bool) $params['uploads_mounted']
+			: null;
+		$raw_mode           = isset( $params['mode'] ) ? sanitize_key( (string) $params['mode'] ) : '';
+		$mode               = in_array( $raw_mode, array( 'local', 'remote' ), true )
+			? $raw_mode
+			: ( true === $uploads_mounted ? 'local' : 'remote' );
+		$worker_uploads_dir = isset( $params['uploads_dir'] ) ? sanitize_text_field( (string) $params['uploads_dir'] ) : '';
+		$raw_state          = isset( $params['state'] ) ? sanitize_key( (string) $params['state'] ) : 'idle';
 		if ( empty( $settings['enabled'] ) && 'processing' !== $raw_state ) {
 			$raw_state = 'paused';
 		}
@@ -366,6 +503,7 @@ class SVOPT_Remote_API {
 		$compat             = svopt_evaluate_version_compatibility( $worker_version, $min_plugin_version );
 
 		$update = array(
+			'mode'                      => $mode,
 			'state'                     => $raw_state,
 			'worker_id'                 => $worker_id,
 			'worker_version'            => $worker_version,
@@ -373,6 +511,7 @@ class SVOPT_Remote_API {
 			'version_compatible'        => (bool) $compat['compatible'],
 			'version_mismatch'          => (string) $compat['mismatch'],
 			'uploads_mounted'           => $uploads_mounted,
+			'worker_uploads_dir'        => $worker_uploads_dir,
 			'vaapi_available'           => ! empty( $params['vaapi_available'] ),
 			'vaapi_vendor'              => isset( $params['vaapi_vendor'] ) ? sanitize_key( (string) $params['vaapi_vendor'] ) : '',
 			'nvenc_available'           => ! empty( $params['nvenc_available'] ),
@@ -394,6 +533,8 @@ class SVOPT_Remote_API {
 			array(
 				'ok'                 => true,
 				'mode'               => $mode,
+				'site_id'            => self::get_site_id(),
+				'site_domain'        => self::get_site_domain_label(),
 				'enabled'            => ! empty( $settings['enabled'] ),
 				'pending_jobs'       => $this->job_queue->get_pending_count(),
 				'max_chunk_bytes'    => $this->get_max_chunk_bytes(),
@@ -414,27 +555,23 @@ class SVOPT_Remote_API {
 	 */
 	public function handle_claim( WP_REST_Request $request ) {
 		$settings    = svopt_get_settings();
-		$mode        = ( 'remote' === ( $settings['mode'] ?? 'local' ) ) ? 'remote' : 'local';
 		$params      = $request->get_json_params();
-		$worker_mode = is_array( $params ) && ! empty( $params['mode'] ) ? sanitize_key( (string) $params['mode'] ) : '';
-		if ( in_array( $worker_mode, array( 'local', 'remote' ), true ) && $worker_mode !== $mode ) {
-			return new WP_Error(
-				'svopt_mode_mismatch',
-				__( 'Worker mode does not match the Operating Mode configured in WordPress settings.', 'sidecar-video-optimizer' ),
-				array( 'status' => 409 )
-			);
-		}
+		$params      = is_array( $params ) ? $params : array();
+		$status_opt  = get_option( self::STATUS_OPTION, array() );
+		$status_opt  = is_array( $status_opt ) ? $status_opt : array();
+		$raw_mode    = ! empty( $params['mode'] ) ? sanitize_key( (string) $params['mode'] ) : '';
+		$mode        = in_array( $raw_mode, array( 'local', 'remote' ), true )
+			? $raw_mode
+			: ( isset( $status_opt['mode'] ) && 'local' === $status_opt['mode'] ? 'local' : 'remote' );
 
-		$worker_id = $this->get_worker_id( $request );
-		$status_opt = get_option( self::STATUS_OPTION, array() );
-		$status_opt = is_array( $status_opt ) ? $status_opt : array();
-		$claim_worker_version = ( is_array( $params ) && array_key_exists( 'worker_version', $params ) )
+		$worker_id            = $this->get_worker_id( $request );
+		$claim_worker_version = array_key_exists( 'worker_version', $params )
 			? svopt_sanitize_version_string( $params['worker_version'] )
 			: ( isset( $status_opt['worker_version'] ) ? svopt_sanitize_version_string( $status_opt['worker_version'] ) : '' );
-		$claim_min_plugin_ver = ( is_array( $params ) && array_key_exists( 'min_plugin_version', $params ) )
+		$claim_min_plugin_ver = array_key_exists( 'min_plugin_version', $params )
 			? svopt_sanitize_version_string( $params['min_plugin_version'] )
 			: ( isset( $status_opt['worker_min_plugin_version'] ) ? svopt_sanitize_version_string( $status_opt['worker_min_plugin_version'] ) : '' );
-		$claim_compat = svopt_evaluate_version_compatibility( $claim_worker_version, $claim_min_plugin_ver );
+		$claim_compat         = svopt_evaluate_version_compatibility( $claim_worker_version, $claim_min_plugin_ver );
 		if ( empty( $claim_compat['compatible'] ) ) {
 			return new WP_Error(
 				'svopt_version_mismatch',
@@ -448,12 +585,21 @@ class SVOPT_Remote_API {
 			);
 		}
 
+		if ( 'local' === $mode && array_key_exists( 'uploads_mounted', $status_opt ) && false === $status_opt['uploads_mounted'] ) {
+			return new WP_Error(
+				'svopt_uploads_not_mounted',
+				__( 'Local uploads directory is not mounted inside the sidecar container.', 'sidecar-video-optimizer' ),
+				array( 'status' => 409 )
+			);
+		}
+
 		$chunk_cap = $this->get_max_chunk_bytes();
 		$cfg       = $this->get_worker_settings_payload();
 
 		if ( empty( $settings['enabled'] ) ) {
 			$this->update_remote_status(
 				array(
+					'mode'          => $mode,
 					'state'         => 'paused',
 					'worker_id'     => $worker_id,
 					'current_file'  => '',
@@ -545,6 +691,7 @@ class SVOPT_Remote_API {
 				'rel_path'            => $rel_path,
 				'filename'            => basename( $rel_path ),
 				'filesize'            => $filesize,
+				'source_head_sha256'  => ( 'local' === $mode ) ? self::compute_file_head_sha256( $abs_path, 4096 ) : '',
 				'already_optimized'   => $already_optimized,
 				'skip_reason'         => $skip_reason,
 				'has_existing_poster' => $has_existing_poster,
@@ -559,8 +706,15 @@ class SVOPT_Remote_API {
 		}
 
 		if ( $job ) {
+			$job_modes                     = isset( $status_opt['job_modes'] ) && is_array( $status_opt['job_modes'] ) ? $status_opt['job_modes'] : array();
+			$job_modes[ (int) $job['id'] ] = $mode;
+			if ( count( $job_modes ) > 32 ) {
+				$job_modes = array_slice( $job_modes, -32, null, true );
+			}
 			$this->update_remote_status(
 				array(
+					'mode'          => $mode,
+					'job_modes'     => $job_modes,
 					'state'         => 'processing',
 					'worker_id'     => $worker_id,
 					'current_file'  => $job['rel_path'],
@@ -570,6 +724,7 @@ class SVOPT_Remote_API {
 		} else {
 			$this->update_remote_status(
 				array(
+					'mode'          => $mode,
 					'state'         => 'idle',
 					'worker_id'     => $worker_id,
 					'current_file'  => '',
@@ -596,16 +751,15 @@ class SVOPT_Remote_API {
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle_download( WP_REST_Request $request ) {
-		$settings = svopt_get_settings();
-		if ( 'remote' !== ( $settings['mode'] ?? 'local' ) ) {
+		$job_id = (int) $request['id'];
+		if ( 'remote' !== $this->get_effective_job_mode( $job_id ) ) {
 			return new WP_Error(
 				'svopt_local_mode_no_transfer',
-				__( 'Video download endpoint is disabled in Local Mode; read files directly from /uploads.', 'sidecar-video-optimizer' ),
+				__( 'Video download endpoint is disabled in Local Mode; read files directly from the mounted uploads directory.', 'sidecar-video-optimizer' ),
 				array( 'status' => 403 )
 			);
 		}
 
-		$job_id    = (int) $request['id'];
 		$worker_id = $this->get_worker_id( $request );
 		$job       = $this->job_queue->get_claimed_job( $job_id, $worker_id );
 
@@ -846,16 +1000,15 @@ class SVOPT_Remote_API {
 	 * @return WP_REST_Response|WP_Error
 	 */
 	public function handle_chunk( WP_REST_Request $request ) {
-		$settings = svopt_get_settings();
-		if ( 'remote' !== ( $settings['mode'] ?? 'local' ) ) {
+		$job_id = (int) $request['id'];
+		if ( 'remote' !== $this->get_effective_job_mode( $job_id ) ) {
 			return new WP_Error(
 				'svopt_local_mode_no_transfer',
-				__( 'Chunk upload endpoint is disabled in Local Mode; write files directly to /uploads.', 'sidecar-video-optimizer' ),
+				__( 'Chunk upload endpoint is disabled in Local Mode; write files directly to the mounted uploads directory.', 'sidecar-video-optimizer' ),
 				array( 'status' => 403 )
 			);
 		}
 
-		$job_id    = (int) $request['id'];
 		$worker_id = $this->get_worker_id( $request );
 		$job       = $this->job_queue->get_claimed_job( $job_id, $worker_id );
 
@@ -941,21 +1094,20 @@ class SVOPT_Remote_API {
 			return new WP_Error( 'svopt_invalid_json', __( 'Invalid completion payload.', 'sidecar-video-optimizer' ), array( 'status' => 400 ) );
 		}
 
-		$settings        = svopt_get_settings();
-		$is_local        = ( 'remote' !== ( $settings['mode'] ?? 'local' ) );
+		$is_local        = ( 'local' === $this->get_effective_job_mode( $job_id ) );
 		$local_files_req = ! empty( $params['local_files'] );
 
 		if ( $is_local && ! $local_files_req ) {
 			return new WP_Error(
 				'svopt_local_files_required',
-				__( 'WordPress is in Local Mode; worker must complete jobs with local_files enabled.', 'sidecar-video-optimizer' ),
+				__( 'This job was claimed in Local Mode; worker must complete it with local_files enabled.', 'sidecar-video-optimizer' ),
 				array( 'status' => 400 )
 			);
 		}
 		if ( ! $is_local && $local_files_req ) {
 			return new WP_Error(
 				'svopt_mode_mismatch',
-				__( 'WordPress is in Remote Mode; local_files completion is not permitted.', 'sidecar-video-optimizer' ),
+				__( 'This job was claimed in Remote Mode; local_files completion is not permitted.', 'sidecar-video-optimizer' ),
 				array( 'status' => 400 )
 			);
 		}
@@ -1158,6 +1310,7 @@ class SVOPT_Remote_API {
 
 		$this->update_remote_status(
 			array(
+				'job_modes'             => $this->pop_job_mode_map( $job_id ),
 				'state'                 => 'idle',
 				'worker_id'             => $worker_id,
 				'current_file'          => '',
@@ -1211,9 +1364,9 @@ class SVOPT_Remote_API {
 		$params   = $request->get_json_params();
 		$params   = is_array( $params ) ? $params : array();
 		$error    = isset( $params['error'] ) ? sanitize_text_field( (string) $params['error'] ) : __( 'Sidecar transcode failed.', 'sidecar-video-optimizer' );
-		$settings = svopt_get_settings();
+		$job_mode = $this->get_effective_job_mode( $job_id );
 
-		if ( 'remote' === ( $settings['mode'] ?? 'local' ) ) {
+		if ( 'remote' === $job_mode ) {
 			$stage_dir = $this->get_stage_dir_path( $job );
 			$fs        = svopt_get_filesystem();
 			if ( $fs && '' !== $stage_dir && is_dir( $stage_dir ) ) {
@@ -1224,6 +1377,7 @@ class SVOPT_Remote_API {
 		$this->job_queue->fail_job( $job_id, $worker_id, $error );
 		$this->update_remote_status(
 			array(
+				'job_modes'     => $this->pop_job_mode_map( $job_id ),
 				'state'         => 'idle',
 				'worker_id'     => $worker_id,
 				'current_file'  => '',
