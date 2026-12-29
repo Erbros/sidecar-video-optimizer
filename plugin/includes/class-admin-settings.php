@@ -1549,7 +1549,7 @@ class SVOPT_Admin_Settings {
 			. "      # WP_SITE_2_UPLOADS_DIR: /uploads/site2 # Uncomment only if site 2 is also on this server (add a second volume above)\n";
 
 		$card_title = __( 'Sidecar Connection', 'sidecar-video-optimizer' );
-		$card_desc  = __( 'Copy the URL, secret, and Docker Compose snippet below to connect your Docker sidecar container. The snippet works as-is from any server (Remote). If Docker runs on the same server as WordPress, uncomment the uploads folder lines for faster direct file access (Local). Keep your secret in a .env file rather than committing it to Git.', 'sidecar-video-optimizer' );
+		$card_desc  = __( 'Save the Docker Compose snippet below as docker-compose.yml on your Docker server, create a .env file in the same folder with WP_SITE_1_SECRET=your_secret, and run docker compose up -d. It works as-is from any server (Remote); if Docker runs on the same server as WordPress, uncomment the uploads folder lines for faster direct file access (Local).', 'sidecar-video-optimizer' );
 		?>
 		<div class="card svopt-remote-card">
 			<h2 class="title"><?php echo esc_html( $card_title ); ?></h2>

@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 4.0.0
+Stable tag: 4.0.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -41,18 +41,22 @@ The companion Docker container source code and setup templates are available at 
 == Installation ==
 
 = Step 1: Install the WordPress Plugin =
-1. Upload the `sidecar-video-optimizer` folder to `/wp-content/plugins/` (or install via **Plugins → Add New**).
-2. Activate **Sidecar Video Optimizer** in WordPress Admin.
-3. Open **Settings → Sidecar Video Optimizer** to review video limits, allowed formats, and poster options.
+1. In WordPress Admin, go to **Plugins → Add New**, search for **Sidecar Video Optimizer**, and click **Install Now** and **Activate** (or upload the `sidecar-video-optimizer` folder to `/wp-content/plugins/`).
+2. Open **Settings → Sidecar Video Optimizer** to review your video settings and find your **Shared Secret** and **Docker Compose Snippet**.
 
 = Step 2: Run the Required Companion Docker Container =
-One sidecar container can serve one or many WordPress sites in any mix of Local and Remote connections:
+On the machine where you run Docker (either the same server as WordPress or any separate server, VPS, or NAS):
 
-1. Copy the **WordPress URL**, one-time **Shared Secret**, and ready-made **Docker Compose Snippet** from **Settings → Sidecar Video Optimizer** (see also `docker-compose.example.yml` in the GitHub repository).
-2. Put your `WP_SITE_1_SECRET` in a `.env` file (`WP_SITE_2_*`, `WP_SITE_3_*`, … for additional sites):
-   * **Remote (default — works from any server or web host):** Leave `volumes:` and `WP_SITE_1_UPLOADS_DIR` commented out.
-   * **Local (same server as WordPress — faster direct file access):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR` (e.g. `/uploads/site1`) and point the volume to that site's `wp-content/uploads` folder.
-3. Start `ghcr.io/erbros/sidecar-video-optimizer:latest`. WordPress automatically detects whether the connected sidecar is Local or Remote and switches the banner to **Sidecar Online**.
+1. **Create a folder** for the sidecar container (for example: `mkdir sidecar-video-optimizer && cd sidecar-video-optimizer`).
+2. **Save `docker-compose.yml`:** In WordPress Admin (**Settings → Sidecar Video Optimizer**), click **Copy Compose Snippet** (`WP_SITE_1_URL` is already filled in for your site) and save it as a file named `docker-compose.yml` in that folder (see also `docker-compose.example.yml` on GitHub).
+3. **Save `.env` with your secret:** Copy the one-time **Shared Secret** from the same settings page, create a file named `.env` in the **same folder** as `docker-compose.yml`, and paste:
+   `WP_SITE_1_SECRET=paste_your_secret_here`
+4. **Choose how the container connects (in `docker-compose.yml`):**
+   * **a) Remote (default — works from any server or shared web host):** No edits needed. Leave `volumes:` and `WP_SITE_1_UPLOADS_DIR` commented out.
+   * **b) Local (optional — faster direct file access when Docker is on the same server as WordPress):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR: /uploads/site1`, and replace `/path/to/wp-content/uploads` with the real path to your site's `wp-content/uploads` folder.
+   * **c) Multiple WordPress sites in one container (optional):** Uncomment or add `WP_SITE_2_URL` in `docker-compose.yml` and add `WP_SITE_2_SECRET=...` in `.env` (`WP_SITE_3_*`, …). Each site can independently use Remote or Local mode (give each Local site its own volume path such as `/uploads/site2`).
+   * **d) Plain HTTP URLs (optional — applies to both Remote and Local):** If any site URL uses `http://` instead of `https://` (such as internal Docker `http://wordpress` or a private LAN/VPN address), make sure `ALLOW_INSECURE_HTTP: "true"` is uncommented.
+5. **Start the container:** Run `docker compose up -d` in that folder. WordPress automatically detects whether the sidecar is connected as Local or Remote and switches the status banner to **Sidecar Online**.
 
 == Frequently Asked Questions ==
 
@@ -69,6 +73,9 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 4.0.1 =
+* Clarified step-by-step `docker-compose.yml` and `.env` setup instructions in the plugin settings card, `readme.txt`, and GitHub documentation, and linked the official WordPress.org plugin page from GitHub.
 
 = 4.0.0 =
 * **Breaking change (clean v4 configuration):** Removed the "primary" site concept (`WP_URL`/`WP_SECRET`) and the Local/Remote mode selector in WordPress Settings. Every site is now configured uniformly in Docker as `WP_SITE_1_URL` + `WP_SITE_1_SECRET` (`WP_SITE_2_*`, `WP_SITE_3_*`, …) — working out of the box in Remote mode, with Local direct file access enabled per site by uncommenting `volumes:` and `WP_SITE_N_UPLOADS_DIR`.
@@ -150,6 +157,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 4.0.1 =
+Clarifies step-by-step Docker Compose and .env setup instructions. (Upgrading from v3.x: update both the plugin and Docker image, replace WP_URL/WP_SECRET with WP_SITE_1_URL/WP_SITE_1_SECRET, and uncomment volumes + WP_SITE_1_UPLOADS_DIR for Local connections.)
 
 = 4.0.0 =
 Breaking upgrade from v3.x: update both the WordPress plugin and Docker image to 4.0.0, replace WP_URL/WP_SECRET with WP_SITE_1_URL/WP_SITE_1_SECRET, and add WP_SITE_1_UPLOADS_DIR for Local connections (mode is now auto-detected from Docker).
