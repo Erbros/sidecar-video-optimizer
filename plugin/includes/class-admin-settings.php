@@ -236,7 +236,7 @@ class SVOPT_Admin_Settings {
 			'svopt_formats_section',
 			__( 'Supported Video Formats', 'sidecar-video-optimizer' ),
 			function () {
-				echo '<p>' . esc_html__( 'Select which video formats the sidecar should optimize. Checked non-MP4 formats are also permitted for WordPress upload and automatically renamed to .mp4 on upload.', 'sidecar-video-optimizer' ) . '</p>';
+				echo '<p>' . esc_html__( 'Select which video formats the sidecar should optimize. Checked non-MP4 formats are also permitted for WordPress upload and converted to .mp4 once optimized by the sidecar.', 'sidecar-video-optimizer' ) . '</p>';
 			},
 			'sidecar-video-optimizer'
 		);
@@ -295,6 +295,12 @@ class SVOPT_Admin_Settings {
 			__( 'Optimize Frontend Video Preload (Core Web Vitals)', 'sidecar-video-optimizer' ),
 			'svopt_poster_section',
 			__( 'Set preload="none" on videos that have a poster image (avoiding eager video downloads on page load) and add playsinline for smooth mobile playback.', 'sidecar-video-optimizer' )
+		);
+		$this->add_checkbox_field(
+			'deduplicate_uploads',
+			__( 'Deduplicate Identical Video Uploads', 'sidecar-video-optimizer' ),
+			'svopt_poster_section',
+			__( 'Reuse the existing optimized MP4 (and its poster) when an identical video is uploaded again to skip re-encoding and save disk space. Deleting one shared Media Library item is safe while this plugin is active; warning: if you later deactivate or uninstall this plugin, deleting one shared item will delete the underlying video file on disk for the remaining items.', 'sidecar-video-optimizer' )
 		);
 
 		add_settings_section(
@@ -635,6 +641,7 @@ class SVOPT_Admin_Settings {
 			'hide_posters_in_media_library' => ! empty( $input['hide_posters_in_media_library'] ),
 			'show_media_library_info'       => ! empty( $input['show_media_library_info'] ),
 			'optimize_video_preload'        => ! empty( $input['optimize_video_preload'] ),
+			'deduplicate_uploads'           => ! empty( $input['deduplicate_uploads'] ),
 		);
 	}
 
@@ -1000,7 +1007,8 @@ class SVOPT_Admin_Settings {
 			);
 		}
 
-		$saved_sub = (int) $stats['total_orig_bytes'] > 0
+		$dedup_count = isset( $stats['deduplicated_count'] ) ? (int) $stats['deduplicated_count'] : 0;
+		$saved_sub   = (int) $stats['total_orig_bytes'] > 0
 			? sprintf(
 				/* translators: 1: original total size, 2: optimized total size */
 				__( '%1$s -> %2$s', 'sidecar-video-optimizer' ),
@@ -1008,6 +1016,13 @@ class SVOPT_Admin_Settings {
 				size_format( (int) $stats['total_opt_bytes'], 1 )
 			)
 			: __( 'Calculated after first optimized video', 'sidecar-video-optimizer' );
+		if ( (int) $stats['total_orig_bytes'] > 0 && $dedup_count > 0 ) {
+			$saved_sub .= ' · ' . sprintf(
+				/* translators: %d: number of deduplicated shared videos */
+				_n( '%d duplicate shared', '%d duplicates shared', $dedup_count, 'sidecar-video-optimizer' ),
+				$dedup_count
+			);
+		}
 
 		$net_saved_bytes = (int) $stats['total_saved_bytes'];
 		if ( (int) $stats['total_orig_bytes'] > 0 ) {
@@ -1164,8 +1179,6 @@ class SVOPT_Admin_Settings {
 				</div>
 			</div>
 
-			<?php $this->render_worker_connection_card( $flashed_secret, $has_secret ); ?>
-
 			<?php $total_videos = isset( $stats['total_videos'] ) ? (int) $stats['total_videos'] : 0; ?>
 			<div class="card svopt-recent-card">
 				<div class="svopt-recent-header">
@@ -1218,9 +1231,19 @@ class SVOPT_Admin_Settings {
 								$codec_pair   = ( '' !== $source_codec && '' !== $to_codec )
 									? $source_codec . ' -> ' . $to_codec
 									: ( '' !== $to_codec ? $to_codec : '—' );
-								$size_pair   = ( $orig_bytes > 0 && $opt_bytes > 0 )
-									? size_format( $orig_bytes, 1 ) . ' -> ' . size_format( $opt_bytes, 1 )
-									: ( $opt_bytes > 0 ? size_format( $opt_bytes, 1 ) : '—' );
+								if ( 'deduplicated' === $v_status && $orig_bytes > 0 ) {
+									$size_pair = sprintf(
+										/* translators: %s: avoided duplicate upload size */
+										__( '%s -> 0 B (shared)', 'sidecar-video-optimizer' ),
+										size_format( $orig_bytes, 1 )
+									);
+								} elseif ( $orig_bytes > 0 && $opt_bytes > 0 ) {
+									$size_pair = size_format( $orig_bytes, 1 ) . ' -> ' . size_format( $opt_bytes, 1 );
+								} elseif ( $opt_bytes > 0 ) {
+									$size_pair = size_format( $opt_bytes, 1 );
+								} else {
+									$size_pair = '—';
+								}
 								?>
 								<tr>
 									<td><a href="<?php echo esc_url( (string) $item['edit_url'] ); ?>"><?php echo esc_html( (string) $item['title'] ); ?></a></td>
@@ -1248,6 +1271,8 @@ class SVOPT_Admin_Settings {
 					<button type="button" id="svopt-load-more-activity-btn" class="button" hidden><?php esc_html_e( 'Load More', 'sidecar-video-optimizer' ); ?></button>
 				</div>
 			</div>
+
+			<?php $this->render_worker_connection_card( $flashed_secret, $has_secret ); ?>
 
 			<form method="post" action="options.php">
 				<?php
@@ -1395,7 +1420,13 @@ class SVOPT_Admin_Settings {
 		$ext          = '' !== $attached ? strtolower( (string) pathinfo( $attached, PATHINFO_EXTENSION ) ) : '';
 
 		if ( '' !== $ver ) {
-			$status = ( 'fast_path' === $raw_status ) ? 'fast_path' : 'transcoded';
+			if ( 'deduplicated' === $raw_status ) {
+				$status = 'deduplicated';
+			} elseif ( 'fast_path' === $raw_status ) {
+				$status = 'fast_path';
+			} else {
+				$status = 'transcoded';
+			}
 		} elseif ( 'pending' === $raw_status ) {
 			$status = 'pending';
 		} elseif ( 'failed' === $raw_status ) {
@@ -1407,7 +1438,15 @@ class SVOPT_Admin_Settings {
 		$this->render_video_status_cell( $post_id, $status, $ext, $last_error, 'media' );
 
 		if ( '' !== $ver ) {
-			if ( $orig_bytes > 0 && $opt_bytes > 0 ) {
+			if ( 'deduplicated' === $status && $orig_bytes > 0 ) {
+				echo '<div class="svopt-media-meta">' . esc_html(
+					sprintf(
+						/* translators: %s: avoided duplicate upload size */
+						__( '-100%% (0 B shared · saved %s)', 'sidecar-video-optimizer' ),
+						size_format( $orig_bytes, 1 )
+					)
+				) . '</div>';
+			} elseif ( $orig_bytes > 0 && $opt_bytes > 0 ) {
 				$saved         = $orig_bytes - $opt_bytes;
 				$pct           = round( ( abs( $saved ) / $orig_bytes ) * 100, 1 );
 				$opt_formatted = size_format( $opt_bytes, 1 );
@@ -1465,6 +1504,8 @@ class SVOPT_Admin_Settings {
 			$status_text = ( 'settings' === $context )
 				? __( 'Already Optimal', 'sidecar-video-optimizer' )
 				: __( 'Already optimal', 'sidecar-video-optimizer' );
+		} elseif ( 'deduplicated' === $status ) {
+			$status_text = __( 'Deduplicated', 'sidecar-video-optimizer' );
 		} elseif ( 'pending' === $status ) {
 			$status_text = ( 'settings' === $context )
 				? __( 'Awaiting Sidecar', 'sidecar-video-optimizer' )
@@ -1486,7 +1527,7 @@ class SVOPT_Admin_Settings {
 			data-svopt-context="<?php echo esc_attr( $context ); ?>"
 		>
 			<div class="svopt-status-line">
-				<?php if ( 'transcoded' === $status || 'fast_path' === $status ) : ?>
+				<?php if ( 'transcoded' === $status || 'fast_path' === $status || 'deduplicated' === $status ) : ?>
 					<button
 						type="button"
 						class="<?php echo esc_attr( 'svopt-badge svopt-badge-' . $status . ' svopt-badge-clickable' ); ?>"
@@ -1538,9 +1579,9 @@ class SVOPT_Admin_Settings {
 			. "      # WP_SITE_1_UPLOADS_DIR: /uploads/site1 # Uncomment only when using \"volumes\" above\n";
 
 		if ( $is_http_site ) {
-			$compose .= "      ALLOW_INSECURE_HTTP: \"true\"\n";
+			$compose .= "      WP_SITE_1_INSECURE_HTTP: \"true\" # Only needed if using http:// (e.g. http://wordpress)\n";
 		} else {
-			$compose .= "      # ALLOW_INSECURE_HTTP: \"true\" # Uncomment if any site URL uses http:// instead of https://\n";
+			$compose .= "      # WP_SITE_1_INSECURE_HTTP: \"true\" # Only needed if using http:// (e.g. http://wordpress)\n";
 		}
 
 		$compose .= "      # Optional: connect more WordPress sites to this same container:\n"

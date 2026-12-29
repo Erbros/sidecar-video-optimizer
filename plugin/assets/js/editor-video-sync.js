@@ -52,6 +52,8 @@
 				return __( 'Optimized (H.264 MP4)', 'sidecar-video-optimizer' );
 			case 'fast_path':
 				return __( 'Fast-path (already compliant)', 'sidecar-video-optimizer' );
+			case 'deduplicated':
+				return __( 'Deduplicated (reused existing MP4)', 'sidecar-video-optimizer' );
 			case 'stale':
 				return __( 'Timed out — check sidecar', 'sidecar-video-optimizer' );
 			default:
@@ -304,7 +306,11 @@
 									setStatus( 'pending' );
 									setElapsed( data.elapsed || 0 );
 									scheduleNext( computeDelay( data.elapsed || 0, nextSidecarOnline ) );
-								} else if ( data.status === 'transcoded' || data.status === 'fast_path' ) {
+								} else if (
+									data.status === 'transcoded' ||
+									data.status === 'fast_path' ||
+									data.status === 'deduplicated'
+								) {
 									applyCompletedState( data );
 								} else if ( data.status === 'stale' ) {
 									wasBlobRef.current = false;

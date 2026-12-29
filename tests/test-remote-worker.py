@@ -423,12 +423,30 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         self.assertEqual(sites[2]["configured_mode"], "local")
         self.assertEqual(sites[2]["uploads_dir"], os.path.normpath(dir3))
 
-        # 3. HTTPS guard without ALLOW_INSECURE_HTTP=true
-        os.environ["WP_SITE_1_URL"] = "http://insecure.example"
-        with self.assertRaises(ValueError):
-            WORKER.load_sites_from_env(allow_insecure_http=False)
-        sites_http = WORKER.load_sites_from_env(allow_insecure_http=True)
-        self.assertEqual(sites_http[0]["url"], "http://insecure.example")
+        # 3. Clean removal of global ALLOW_INSECURE_HTTP + per-site WP_SITE_N_INSECURE_HTTP isolation
+        os.environ["ALLOW_INSECURE_HTTP"] = "true"
+        with self.assertRaises(ValueError) as ctx_global_http:
+            WORKER.load_sites_from_env()
+        self.assertIn("WP_SITE_1_INSECURE_HTTP", str(ctx_global_http.exception))
+        del os.environ["ALLOW_INSECURE_HTTP"]
+
+        os.environ["WP_SITE_1_URL"] = "http://insecure1.example"
+        with self.assertRaises(ValueError) as ctx_site1_http:
+            WORKER.load_sites_from_env()
+        self.assertIn("WP_SITE_1_INSECURE_HTTP", str(ctx_site1_http.exception))
+
+        os.environ["WP_SITE_1_INSECURE_HTTP"] = "true"
+        os.environ["WP_SITE_2_URL"] = "http://insecure2.example"
+        with self.assertRaises(ValueError) as ctx_site2_http:
+            WORKER.load_sites_from_env()
+        self.assertIn("WP_SITE_2_INSECURE_HTTP", str(ctx_site2_http.exception))
+
+        os.environ["WP_SITE_2_URL"] = "https://site2.example"
+        sites_http = WORKER.load_sites_from_env()
+        self.assertEqual(sites_http[0]["url"], "http://insecure1.example")
+        self.assertTrue(sites_http[0]["insecure_http"])
+        self.assertFalse(sites_http[1]["insecure_http"])
+        del os.environ["WP_SITE_1_INSECURE_HTTP"]
 
         # 4. Duplicate URL rejection
         os.environ["WP_SITE_1_URL"] = "https://site1.example"
@@ -701,15 +719,16 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 fh.write(state2.secret)
 
             for k in list(os.environ.keys()):
-                if k.startswith("WP_"):
+                if k.startswith("WP_") or k == "ALLOW_INSECURE_HTTP":
                     del os.environ[k]
-            os.environ["ALLOW_INSECURE_HTTP"] = "true"
             os.environ["ENABLE_VAAPI"] = "false"
             os.environ["JOB_HEARTBEAT_SECONDS"] = "1"
             os.environ["WP_SITE_1_URL"] = url1
             os.environ["WP_SITE_1_SECRET"] = state1.secret
+            os.environ["WP_SITE_1_INSECURE_HTTP"] = "true"
             os.environ["WP_SITE_2_URL"] = url2
             os.environ["WP_SITE_2_SECRET_FILE"] = secret2_file
+            os.environ["WP_SITE_2_INSECURE_HTTP"] = "true"
 
             sites = WORKER.load_sites_from_env()
             work_dir = os.path.join(self.tmpdir, "work")
@@ -868,7 +887,6 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         tnp.start()
 
         try:
-            os.environ["ALLOW_INSECURE_HTTP"] = "true"
             os.environ["ENABLE_VAAPI"] = "false"
 
             sites = [
@@ -1170,25 +1188,29 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
 
         try:
             for k in list(os.environ.keys()):
-                if k.startswith("WP_"):
+                if k.startswith("WP_") or k == "ALLOW_INSECURE_HTTP":
                     del os.environ[k]
             missing_uploads = os.path.join(self.tmpdir, "does-not-exist-uploads")
-            os.environ["ALLOW_INSECURE_HTTP"] = "true"
             os.environ["ENABLE_VAAPI"] = "false"
             os.environ["WP_SITE_1_URL"] = f"http://127.0.0.1:{srv_1.server_port}"
             os.environ["WP_SITE_1_SECRET"] = state_local_1.secret
             os.environ["WP_SITE_1_UPLOADS_DIR"] = uploads_dir_1
+            os.environ["WP_SITE_1_INSECURE_HTTP"] = "true"
             os.environ["WP_SITE_2_URL"] = f"http://127.0.0.1:{srv_2.server_port}"
             os.environ["WP_SITE_2_SECRET"] = state_local_2.secret
             os.environ["WP_SITE_2_UPLOADS_DIR"] = uploads_dir_2
+            os.environ["WP_SITE_2_INSECURE_HTTP"] = "true"
             os.environ["WP_SITE_3_URL"] = f"http://127.0.0.1:{srv_d.server_port}"
             os.environ["WP_SITE_3_SECRET"] = state_dup_wp.secret
+            os.environ["WP_SITE_3_INSECURE_HTTP"] = "true"
             os.environ["WP_SITE_4_URL"] = f"http://127.0.0.1:{srv_c.server_port}"
             os.environ["WP_SITE_4_SECRET"] = state_crosswired.secret
             os.environ["WP_SITE_4_UPLOADS_DIR"] = uploads_dir_wrong
+            os.environ["WP_SITE_4_INSECURE_HTTP"] = "true"
             os.environ["WP_SITE_5_URL"] = f"http://127.0.0.1:{srv_u.server_port}"
             os.environ["WP_SITE_5_SECRET"] = state_unmounted.secret
             os.environ["WP_SITE_5_UPLOADS_DIR"] = missing_uploads
+            os.environ["WP_SITE_5_INSECURE_HTTP"] = "true"
 
             sites = WORKER.load_sites_from_env()
             work_dir = os.path.join(self.tmpdir, "work-local")
@@ -1346,7 +1368,6 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
         t_wo.start()
         t_po.start()
         try:
-            os.environ["ALLOW_INSECURE_HTTP"] = "true"
             os.environ["SVOPT_WORKER_VERSION"] = "3.1.0"
             work_dir = os.path.join(self.tmpdir, "work-ver")
             os.makedirs(work_dir, exist_ok=True)

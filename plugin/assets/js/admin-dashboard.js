@@ -7,6 +7,7 @@
 
 	var apiFetch = wp.apiFetch;
 	var __ = wp.i18n.__;
+	var _n = wp.i18n._n;
 	var sprintf = wp.i18n.sprintf;
 
 	var config = window.svoptDashboardConfig || {
@@ -47,6 +48,8 @@
 				return context === 'media'
 					? __( 'Already optimal', 'sidecar-video-optimizer' )
 					: __( 'Already Optimal', 'sidecar-video-optimizer' );
+			case 'deduplicated':
+				return __( 'Deduplicated', 'sidecar-video-optimizer' );
 			case 'pending':
 				return context === 'media'
 					? __( 'Pending', 'sidecar-video-optimizer' )
@@ -178,7 +181,7 @@
 		var line = document.createElement( 'div' );
 		line.className = 'svopt-status-line';
 
-		if ( st === 'transcoded' || st === 'fast_path' ) {
+		if ( st === 'transcoded' || st === 'fast_path' || st === 'deduplicated' ) {
 			var badgeBtn = document.createElement( 'button' );
 			badgeBtn.type = 'button';
 			badgeBtn.className = 'svopt-badge svopt-badge-' + st + ' svopt-badge-clickable';
@@ -228,7 +231,8 @@
 			openConfirmState &&
 			openConfirmState.videoId === videoId &&
 			( ( openConfirmState.mode === 'optimize' && st === 'untracked' ) ||
-				( openConfirmState.mode === 'recheck' && ( st === 'transcoded' || st === 'fast_path' ) ) )
+				( openConfirmState.mode === 'recheck' &&
+					( st === 'transcoded' || st === 'fast_path' || st === 'deduplicated' ) ) )
 		) {
 			renderInlineConfirm( cell, openConfirmState.mode );
 		}
@@ -579,10 +583,19 @@
 				? '+' + Math.abs( pct ).toFixed( 1 ) + '%'
 				: pct.toFixed( 1 ) + '%';
 			setText( 'svopt-kpi-saved', ( stats.total_saved_formatted || '0 B' ) + ' (' + pctText + ')' );
-			setText(
-				'svopt-kpi-saved-sub',
-				( stats.total_orig_formatted || '0 B' ) + ' -> ' + ( stats.total_opt_formatted || '0 B' )
-			);
+			var savedSub =
+				( stats.total_orig_formatted || '0 B' ) + ' -> ' + ( stats.total_opt_formatted || '0 B' );
+			var dedupCount = Number( stats.deduplicated_count || 0 );
+			if ( dedupCount > 0 ) {
+				savedSub +=
+					' · ' +
+					sprintf(
+						/* translators: %d: number of deduplicated shared videos */
+						_n( '%d duplicate shared', '%d duplicates shared', dedupCount, 'sidecar-video-optimizer' ),
+						dedupCount
+					);
+			}
+			setText( 'svopt-kpi-saved-sub', savedSub );
 		} else {
 			setText( 'svopt-kpi-saved', '0 B' );
 			setText( 'svopt-kpi-saved-sub', __( 'Calculated after first optimized video', 'sidecar-video-optimizer' ) );
@@ -665,7 +678,9 @@
 			tr.appendChild( codecTd );
 
 			var sizeTd = document.createElement( 'td' );
-			if ( ( item.orig_bytes || 0 ) > 0 && ( item.opt_bytes || 0 ) > 0 ) {
+			if ( item.status === 'deduplicated' && ( item.orig_bytes || 0 ) > 0 ) {
+				sizeTd.textContent = item.orig_formatted + ' -> ' + __( '0 B (shared)', 'sidecar-video-optimizer' );
+			} else if ( ( item.orig_bytes || 0 ) > 0 && ( item.opt_bytes || 0 ) > 0 ) {
 				sizeTd.textContent = item.orig_formatted + ' -> ' + item.opt_formatted;
 			} else if ( ( item.opt_bytes || 0 ) > 0 ) {
 				sizeTd.textContent = item.opt_formatted;

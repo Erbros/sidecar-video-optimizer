@@ -41,8 +41,7 @@ services:
       # WP_SITE_1_SECRET_FILE: /run/secrets/wp_site_1_secret # Alternative using Docker Secrets
       # Same server as WordPress? Uncomment this line AND `volumes:` above for faster Local access:
       # WP_SITE_1_UPLOADS_DIR: /uploads/site1
-      # Uncomment if any site URL uses http:// instead of https:// (for example http://wordpress):
-      # ALLOW_INSECURE_HTTP: "true"
+      # WP_SITE_1_INSECURE_HTTP: "true" # Only needed if using http:// (e.g. http://wordpress)
 
       # =========================================================================
       # Site 2 — Example: Adding another Remote WordPress site (separate server / web host)
@@ -61,6 +60,7 @@ services:
       # WP_SITE_3_URL: http://wordpress-site3
       # WP_SITE_3_SECRET: ${WP_SITE_3_SECRET}
       # WP_SITE_3_UPLOADS_DIR: /uploads/site3
+      # WP_SITE_3_INSECURE_HTTP: "true" # Only needed if using http:// (e.g. http://wordpress)
 
       # --- Optional: Sidecar name (shown with built-in default) ---
       # Friendly name shown in WordPress status and startup logs (default: "svopt-<hostname>").

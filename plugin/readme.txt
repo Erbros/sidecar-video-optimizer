@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 4.0.1
+Stable tag: 4.1.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -51,12 +51,12 @@ On the machine where you run Docker (either the same server as WordPress or any 
 2. **Save `docker-compose.yml`:** In WordPress Admin (**Settings → Sidecar Video Optimizer**), click **Copy Compose Snippet** (`WP_SITE_1_URL` is already filled in for your site) and save it as a file named `docker-compose.yml` in that folder (see also `docker-compose.example.yml` on GitHub).
 3. **Save `.env` with your secret:** Copy the one-time **Shared Secret** from the same settings page, create a file named `.env` in the **same folder** as `docker-compose.yml`, and paste:
    `WP_SITE_1_SECRET=paste_your_secret_here`
-4. **Choose how the container connects (in `docker-compose.yml`):**
+4. **Choose Remote or Local mode (in `docker-compose.yml`):**
    * **a) Remote (default — works from any server or shared web host):** No edits needed. Leave `volumes:` and `WP_SITE_1_UPLOADS_DIR` commented out.
-   * **b) Local (optional — faster direct file access when Docker is on the same server as WordPress):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR: /uploads/site1`, and replace `/path/to/wp-content/uploads` with the real path to your site's `wp-content/uploads` folder.
-   * **c) Multiple WordPress sites in one container (optional):** Uncomment or add `WP_SITE_2_URL` in `docker-compose.yml` and add `WP_SITE_2_SECRET=...` in `.env` (`WP_SITE_3_*`, …). Each site can independently use Remote or Local mode (give each Local site its own volume path such as `/uploads/site2`).
-   * **d) Plain HTTP URLs (optional — applies to both Remote and Local):** If any site URL uses `http://` instead of `https://` (such as internal Docker `http://wordpress` or a private LAN/VPN address), make sure `ALLOW_INSECURE_HTTP: "true"` is uncommented.
-5. **Start the container:** Run `docker compose up -d` in that folder. WordPress automatically detects whether the sidecar is connected as Local or Remote and switches the status banner to **Sidecar Online**.
+   * **b) Local (faster direct file access when Docker runs on the same server as WordPress):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR: /uploads/site1`, and replace `/path/to/wp-content/uploads` with the real path to your site's `wp-content/uploads` folder.
+5. **Connect additional WordPress sites (optional):** To serve more sites from this same container, add `WP_SITE_2_URL` and `WP_SITE_2_SECRET` (`WP_SITE_3_*`, and so on) in `docker-compose.yml` and `.env`, choosing **4a (Remote)** or **4b (Local)** for each site (give every Local site its own volume path such as `/uploads/site2`).
+6. **Using plain `http://` URLs (optional):** If a site URL uses `http://` instead of `https://` (such as internal Docker `http://wordpress` or a private LAN/VPN address), uncomment `WP_SITE_1_INSECURE_HTTP: "true"` for that site (`WP_SITE_2_INSECURE_HTTP`, and so on). Other sites still require `https://`.
+7. **Start the container:** Run `docker compose up -d` in that folder. WordPress automatically detects whether the sidecar is connected as Local or Remote and switches the status banner to **Sidecar Online**.
 
 == Frequently Asked Questions ==
 
@@ -73,6 +73,12 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 4.1.0 =
+* Added optional **Deduplicate Identical Video Uploads** setting (off by default): identical uploads reuse the existing optimized MP4 and poster instead of being processed again, including uploads that arrive while the first copy is still being optimized. Deleting one shared Media Library item is safe while the plugin is active; if the plugin is later deactivated or uninstalled, deleting one shared item deletes the file for the others.
+* Videos keep their original extension (e.g. `.mov`) until optimization completes, so files stay playable if the plugin is removed or the sidecar is slow; post URLs are migrated to the `.mp4` automatically afterwards.
+* Replaced the Docker-wide `ALLOW_INSECURE_HTTP` variable with per-site `WP_SITE_N_INSECURE_HTTP: "true"` (only needed for connections using `http://`). If you used `ALLOW_INSECURE_HTTP`, rename it when updating the Docker image.
+* Moved **Recent Video Activity** above **Sidecar Connection** in Settings.
 
 = 4.0.1 =
 * Clarified step-by-step `docker-compose.yml` and `.env` setup instructions in the plugin settings card, `readme.txt`, and GitHub documentation, and linked the official WordPress.org plugin page from GitHub.
@@ -157,6 +163,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 4.1.0 =
+Adds optional upload deduplication and keeps original video extensions until optimization finishes. Docker users: ALLOW_INSECURE_HTTP is replaced by per-site WP_SITE_N_INSECURE_HTTP when updating the image.
 
 = 4.0.1 =
 Clarifies step-by-step Docker Compose and .env setup instructions. (Upgrading from v3.x: update both the plugin and Docker image, replace WP_URL/WP_SECRET with WP_SITE_1_URL/WP_SITE_1_SECRET, and uncomment volumes + WP_SITE_1_UPLOADS_DIR for Local connections.)

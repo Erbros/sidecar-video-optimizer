@@ -192,6 +192,12 @@
 	border: 1px solid #b8d7f0;
 }
 
+.svopt-badge-deduplicated {
+	background: #f3f0ff;
+	color: #3c227a;
+	border: 1px solid #c9b8f5;
+}
+
 .svopt-badge-pending {
 	background: #fcf9e8;
 	color: #614200;

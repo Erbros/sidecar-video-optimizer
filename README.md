@@ -13,7 +13,7 @@ Automatically convert uploaded WordPress videos into smaller, universally playab
 
 1. **Upload videos normally in WordPress** — works from the Media Library and directly inside the Gutenberg Video block (supports `.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`, `.avi`, and more).
 2. **Automatic optimization in the background** — the Docker container converts large, incompatible, or poorly compressed videos (such as iPhone HEVC `.mov` files or high-bitrate screen recordings) into web-friendly H.264 MP4s (`yuv420p`, BT.709 color, `+faststart`, stereo 48 kHz AAC audio) capped to your chosen resolution, bitrate, frame rate, and preset (plus optional silent mode).
-3. **Never wastes space or bandwidth** — already-optimal videos are approved without re-encoding (`fast_path`), and an automatic size guard ensures a re-encoded video never replaces a smaller original.
+3. **Never wastes space or bandwidth** — already-optimal videos are approved without re-encoding (`fast_path`), an automatic size guard ensures a re-encoded video never replaces a smaller original, and optional **upload deduplication** (off by default) reuses existing optimized MP4s and posters with reference-counted delete safety when identical videos are uploaded again.
 4. **Automatic poster & featured images** — extracts a `-poster.jpg` thumbnail frame, inherits the original video's date and author, and optionally sets it as the post's Featured Image when unset.
 5. **Live WordPress sync** — updates attachment metadata, refreshes video blocks automatically while you edit, shows optimization status and storage savings in the Media Library, and prevents stale browser caches with `?v=<size>-<mtime>`.
 
@@ -33,12 +33,12 @@ All WordPress connections are configured uniformly as numbered entries (`WP_SITE
    ```env
    WP_SITE_1_SECRET=paste_your_secret_here
    ```
-4. **Choose how the container connects (in `docker-compose.yml`):**
+4. **Choose Remote or Local mode (in `docker-compose.yml`):**
    - **a) Remote (default — works from any server or shared web host):** No edits needed. Leave `volumes:` and `WP_SITE_1_UPLOADS_DIR` commented out.
-   - **b) Local (optional — faster direct file access on the same server as WordPress):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR: /uploads/site1`, and replace `/path/to/wp-content/uploads` with your site's real uploads path.
-   - **c) Multiple WordPress sites in one container (optional):** Uncomment or add `WP_SITE_2_URL` in `docker-compose.yml` and add `WP_SITE_2_SECRET=...` in `.env` (`WP_SITE_3_*`, …). Each site can independently be Remote or Local (give each Local site its own volume path such as `/uploads/site2`).
-   - **d) Plain HTTP URLs (optional — applies to both Remote and Local):** If any site URL uses `http://` instead of `https://` (such as internal Docker `http://wordpress` or a private LAN/VPN address), make sure `ALLOW_INSECURE_HTTP: "true"` is uncommented.
-5. **Start the container:** Run `docker compose up -d` in that folder. Each site's dashboard banner will switch to **Sidecar Online** and automatically display **Local** or **Remote**.
+   - **b) Local (faster direct file access on the same server as WordPress):** Uncomment `volumes:` and `WP_SITE_1_UPLOADS_DIR: /uploads/site1`, and replace `/path/to/wp-content/uploads` with your site's real uploads path.
+5. **Connect additional WordPress sites (optional):** To serve more sites from this same container, add `WP_SITE_2_URL` and `WP_SITE_2_SECRET` (`WP_SITE_3_*`, and so on) in `docker-compose.yml` and `.env`, choosing **4a (Remote)** or **4b (Local)** for each site (give every Local site its own volume path such as `/uploads/site2`).
+6. **Using plain `http://` URLs (optional):** If a site URL uses `http://` instead of `https://` (such as internal Docker `http://wordpress` or a private LAN/VPN address), uncomment `WP_SITE_1_INSECURE_HTTP: "true"` for that site (`WP_SITE_2_INSECURE_HTTP`, and so on). Other sites still require `https://`.
+7. **Start the container:** Run `docker compose up -d` in that folder. Each site's dashboard banner will switch to **Sidecar Online** and automatically display **Local** or **Remote**.
 
 ## Hardware Acceleration (Optional)
 
@@ -57,7 +57,7 @@ The container only accepts the minimal infrastructure, hardware, and site connec
 | `WP_SITE_N_URL` | `""` | WordPress site URL for connection `N` (`1`, `2`, `3`, …; required). |
 | `WP_SITE_N_SECRET` | `""` | Shared 256-bit HMAC secret for connection `N` (required; also supports `WP_SITE_N_SECRET_FILE`). |
 | `WP_SITE_N_UPLOADS_DIR` | `""` | Optional container path where site `N`'s `wp-content/uploads` folder is mounted (e.g. `/uploads/site1`). Set together with `volumes:` for faster **Local** direct file access on the same server; leave unset for **Remote** mode. |
-| `ALLOW_INSECURE_HTTP` | `false` | Allow plain `http://` for internal Docker networks (e.g. `http://wordpress`), private LAN, or VPN tunnels without TLS. |
+| `WP_SITE_N_INSECURE_HTTP` | `false` | Allow plain `http://` for connection `N` only (e.g. internal Docker `http://wordpress`, private LAN, or VPN). Other sites still require `https://`. |
 | `WORKER_ID` | `""` | Optional sidecar label shown in logs and WordPress status. |
 | `PUID` / `PGID` | `33` / `33` | UID/GID matching Local WordPress uploads ownership (`www-data` is `33:33`). |
 | `ENABLE_VAAPI` | `true` | Allow Intel / AMD VAAPI hardware acceleration when `/dev/dri` is mounted. |

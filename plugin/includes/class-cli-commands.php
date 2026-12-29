@@ -122,6 +122,10 @@ class SVOPT_CLI_Commands {
 				'value'  => (int) ( $stats['fast_path_count'] ?? 0 ),
 			),
 			array(
+				'metric' => 'deduplicated',
+				'value'  => (int) ( $stats['deduplicated_count'] ?? 0 ),
+			),
+			array(
 				'metric' => 'pending',
 				'value'  => (int) ( $stats['pending_count'] ?? 0 ),
 			),

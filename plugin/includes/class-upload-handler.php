@@ -1,6 +1,6 @@
 <?php
 /**
- * Upload handler: MIME types and Gutenberg/REST-safe MP4 renaming.
+ * Upload handler: video MIME recognition, stem-collision protection, and upload queueing.
  *
  * @package SidecarVideoOptimizer
  */
@@ -49,37 +49,34 @@ class SVOPT_Upload_Handler {
 		add_filter( 'wp_check_filetype_and_ext', array( $this, 'filter_check_filetype_and_ext' ), 10, 5 );
 		add_filter( 'wp_unique_filename', array( $this, 'avoid_mp4_stem_collision' ), 10, 4 );
 
-		// Hook both upload and sideload (do NOT use wp_handle_upload_prefilter, which Gutenberg REST bypasses).
-		add_filter( 'wp_handle_upload', array( $this, 'rename_uploaded_video_to_mp4' ) );
-		add_filter( 'wp_handle_sideload', array( $this, 'rename_uploaded_video_to_mp4' ) );
 		add_action( 'add_attachment', array( $this, 'mark_video_attachment_pending' ), 20 );
 	}
 
 	/**
-	 * Return true only when optimization is enabled and a compatible sidecar container is currently online and ready.
+	 * Check whether any supported video file already exists in a directory for a given filename stem.
 	 *
+	 * @param string             $dir_slashed      Target upload directory with trailing slash.
+	 * @param string             $stem             Filename without extension.
+	 * @param array<int, string> $video_extensions Supported lowercase video extensions.
 	 * @return bool
 	 */
-	private function is_sidecar_ready_for_rename() {
-		$settings = svopt_get_settings();
-		if ( empty( $settings['enabled'] ) || ! $this->meta_sync ) {
-			return false;
+	private function stem_has_existing_video( $dir_slashed, $stem, array $video_extensions ) {
+		foreach ( $video_extensions as $v_ext ) {
+			if ( file_exists( $dir_slashed . $stem . '.' . $v_ext ) || file_exists( $dir_slashed . $stem . '.' . strtoupper( $v_ext ) ) ) {
+				return true;
+			}
 		}
 
-		$sidecar = $this->meta_sync->get_sidecar_status();
-
-		return (
-			! empty( $sidecar['online'] ) &&
-			! empty( $sidecar['version_compatible'] ) &&
-			empty( $sidecar['uploads_missing'] )
-		);
+		return false;
 	}
 
 	/**
-	 * Prevent offline non-MP4 uploads from sharing a stem with an existing .mp4 file in the same directory.
+	 * Prevent uploaded videos from sharing a filename stem with any existing video in the same directory.
 	 *
-	 * When the sidecar is offline, non-MP4 uploads keep their real extension instead of being renamed to .mp4.
-	 * Avoiding an existing <stem>.mp4 prevents a later Local Mode transcode from overwriting an unrelated MP4.
+	 * Non-MP4 uploads keep their real extension and MIME type while queued so files remain playable if
+	 * optimization is delayed or the plugin is removed. Ensuring each uploaded video has a unique stem
+	 * across all video extensions guarantees that converting <stem>.<ext> -> <stem>.mp4 never overwrites
+	 * an unrelated .mp4 or another queued video (e.g. clip.mov alongside clip.mp4 or clip.webm).
 	 *
 	 * @param string        $filename                 Unique filename chosen by WordPress.
 	 * @param string        $ext                      File extension (usually with leading dot).
@@ -92,16 +89,13 @@ class SVOPT_Upload_Handler {
 			return $filename;
 		}
 
-		if ( $this->is_sidecar_ready_for_rename() ) {
-			return $filename;
-		}
-
 		$raw_ext = ltrim( strtolower( (string) $ext ), '.' );
 		if ( '' === $raw_ext ) {
 			$raw_ext = strtolower( (string) pathinfo( (string) $filename, PATHINFO_EXTENSION ) );
 		}
 
-		if ( '' === $raw_ext || 'mp4' === $raw_ext || ! in_array( $raw_ext, svopt_get_enabled_video_extensions(), true ) ) {
+		$all_video_exts = array_keys( svopt_get_supported_video_formats() );
+		if ( '' === $raw_ext || ! in_array( $raw_ext, $all_video_exts, true ) ) {
 			return $filename;
 		}
 
@@ -115,7 +109,7 @@ class SVOPT_Upload_Handler {
 		$actual_ext  = substr( $filename_str, $dot_pos );
 		$dir_slashed = trailingslashit( (string) $dir );
 
-		if ( ! file_exists( $dir_slashed . $base_stem . '.mp4' ) ) {
+		if ( ! $this->stem_has_existing_video( $dir_slashed, $base_stem, $all_video_exts ) ) {
 			return $filename;
 		}
 
@@ -124,7 +118,7 @@ class SVOPT_Upload_Handler {
 			$candidate = $base_stem . '-' . $suffix;
 			if (
 				! file_exists( $dir_slashed . $candidate . $actual_ext ) &&
-				! file_exists( $dir_slashed . $candidate . '.mp4' )
+				! $this->stem_has_existing_video( $dir_slashed, $candidate, $all_video_exts )
 			) {
 				return $candidate . $actual_ext;
 			}
@@ -287,72 +281,14 @@ class SVOPT_Upload_Handler {
 	}
 
 	/**
-	 * Rename non-MP4 video uploads to a unique .mp4 filename without appending cache-busting parameters.
-	 *
-	 * @param array<string, mixed> $upload Upload result array (file, url, type, error).
-	 * @return array<string, mixed>
-	 */
-	public function rename_uploaded_video_to_mp4( $upload ) {
-		if ( ! is_array( $upload ) || ! empty( $upload['error'] ) || empty( $upload['file'] ) ) {
-			return $upload;
-		}
-
-		if ( ! $this->is_sidecar_ready_for_rename() ) {
-			return $upload;
-		}
-
-		$file = (string) $upload['file'];
-		if ( ! file_exists( $file ) ) {
-			return $upload;
-		}
-
-		$path_parts = pathinfo( $file );
-		$ext        = isset( $path_parts['extension'] ) ? strtolower( $path_parts['extension'] ) : '';
-		$enabled    = svopt_get_enabled_video_extensions();
-
-		if ( 'mp4' === $ext || ! in_array( $ext, $enabled, true ) ) {
-			return $upload;
-		}
-
-		$dir         = $path_parts['dirname'];
-		$desired_mp4 = $path_parts['filename'] . '.mp4';
-		$unique_mp4  = wp_unique_filename( $dir, $desired_mp4 );
-		$new_file    = trailingslashit( $dir ) . $unique_mp4;
-
-		$fs = svopt_get_filesystem();
-		if ( ! $fs || ! $fs->move( $file, $new_file, false ) ) {
-			return $upload;
-		}
-
-		$old_basename = basename( $file );
-		$upload['file'] = $new_file;
-		$upload['type'] = 'video/mp4';
-
-		if ( ! empty( $upload['url'] ) ) {
-			$url_dir = substr( $upload['url'], 0, (int) strrpos( $upload['url'], '/' ) + 1 );
-			if ( '' !== $url_dir ) {
-				$upload['url'] = $url_dir . rawurlencode( $unique_mp4 );
-			} else {
-				$upload['url'] = str_replace( $old_basename, $unique_mp4, $upload['url'] );
-			}
-		}
-
-		return $upload;
-	}
-
-	/**
-	 * Mark newly created video attachments as pending optimization when sidecar processing is enabled.
+	 * Mark newly created video attachments as pending optimization when sidecar processing is enabled,
+	 * passively recording a content fingerprint and deduplicating identical uploads when enabled.
 	 *
 	 * @param int $attachment_id Attachment post ID.
 	 */
 	public function mark_video_attachment_pending( $attachment_id ) {
 		$attachment_id = (int) $attachment_id;
 		if ( $attachment_id <= 0 ) {
-			return;
-		}
-
-		$settings = svopt_get_settings();
-		if ( empty( $settings['enabled'] ) ) {
 			return;
 		}
 
@@ -365,8 +301,36 @@ class SVOPT_Upload_Handler {
 			return;
 		}
 
-		$rel_path = ltrim( str_replace( '\\', '/', (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) ), '/' );
-		$abs_path = svopt_resolve_upload_path( $rel_path, true );
+		$rel_path        = ltrim( str_replace( '\\', '/', (string) get_post_meta( $attachment_id, '_wp_attached_file', true ) ), '/' );
+		$abs_path        = svopt_resolve_upload_path( $rel_path, true );
+		$incoming_bytes  = 0;
+		$src_fingerprint = '';
+
+		if ( '' !== $abs_path && file_exists( $abs_path ) ) {
+			clearstatcache( true, $abs_path );
+			$incoming_bytes  = (int) wp_filesize( $abs_path );
+			$src_fingerprint = svopt_compute_video_fingerprint( $abs_path );
+			if ( '' !== $src_fingerprint ) {
+				SVOPT_Meta_Sync::add_unique_hash_meta( $attachment_id, '_svopt_src_hash', $src_fingerprint );
+			}
+		}
+
+		$settings = svopt_get_settings();
+		if ( empty( $settings['enabled'] ) ) {
+			return;
+		}
+
+		if ( ! empty( $settings['deduplicate_uploads'] ) && '' !== $src_fingerprint && $this->meta_sync ) {
+			$match = $this->meta_sync->find_duplicate_match_by_fingerprint( $src_fingerprint, $attachment_id );
+			if ( is_array( $match ) && 'completed' === ( $match['type'] ?? '' ) ) {
+				if ( $this->meta_sync->apply_completed_deduplication( $attachment_id, $rel_path, $incoming_bytes, $src_fingerprint, $match ) ) {
+					return;
+				}
+			} elseif ( is_array( $match ) && 'pending' === ( $match['type'] ?? '' ) ) {
+				$this->meta_sync->link_pending_deduplication( $attachment_id, $incoming_bytes, (int) $match['attachment_id'] );
+				return;
+			}
+		}
 
 		$sidecar   = $this->meta_sync ? $this->meta_sync->get_sidecar_status() : array();
 		$is_remote = ( ! empty( $sidecar['online'] ) && 'remote' === ( $sidecar['mode'] ?? '' ) );

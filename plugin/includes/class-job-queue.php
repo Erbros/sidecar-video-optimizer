@@ -288,6 +288,21 @@ class SVOPT_Job_Queue {
 				continue;
 			}
 
+			// Skip in-flight duplicate uploads waiting on an active pending leader so no redundant job is created.
+			$pending_of = (int) get_post_meta( $attachment_id, '_svopt_dedup_pending_of', true );
+			if (
+				$pending_of > 0 &&
+				'trash' !== get_post_status( $pending_of ) &&
+				'pending' === (string) get_post_meta( $pending_of, '_svopt_opt_status', true ) &&
+				'' === (string) get_post_meta( $pending_of, '_svopt_opt_ver', true )
+			) {
+				continue;
+			}
+			if ( $pending_of > 0 ) {
+				delete_post_meta( $attachment_id, '_svopt_dedup_pending_of' );
+				delete_post_meta( $attachment_id, '_svopt_dedup_orig_size' );
+			}
+
 			$job_id = $this->enqueue_attachment( $attachment_id, $rel_path, true );
 			if ( $job_id > 0 ) {
 				update_post_meta( $attachment_id, '_svopt_opt_status', 'pending' );
@@ -755,6 +770,9 @@ class SVOPT_Job_Queue {
 			foreach ( array_unique( $failed_ids ) as $fid ) {
 				update_post_meta( $fid, '_svopt_opt_status', 'failed' );
 				update_post_meta( $fid, '_svopt_last_error', $clean_err );
+			}
+			if ( $attachment_id > 0 && class_exists( 'SVOPT_Meta_Sync' ) ) {
+				SVOPT_Meta_Sync::promote_pending_dedup_followers( $attachment_id, $this );
 			}
 			if ( ! empty( $failed_ids ) ) {
 				wp_cache_delete( 'summary', SVOPT_Meta_Sync::STATS_CACHE_GROUP );

@@ -3,7 +3,7 @@
  * Plugin Name:       Sidecar Video Optimizer
  * Plugin URI:        https://github.com/Erbros/sidecar-video-optimizer
  * Description:       Pairs with a self-hosted Docker sidecar to transcode uploaded videos to web-optimized H.264 MP4, generate poster images, and keep WordPress metadata and caches synchronized.
- * Version:           4.0.1
+ * Version:           4.1.0
  * Requires at least: 6.2
  * Requires PHP:      7.4
  * Author:            Erbros
@@ -16,7 +16,7 @@ if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
 
-define( 'SVOPT_VERSION', '4.0.1' );
+define( 'SVOPT_VERSION', '4.1.0' );
 define( 'SVOPT_MIN_WORKER_VERSION', '4.0.0' );
 define( 'SVOPT_PLUGIN_FILE', __FILE__ );
 define( 'SVOPT_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
@@ -293,6 +293,7 @@ function svopt_get_default_settings() {
 		'hide_posters_in_media_library' => false,
 		'show_media_library_info'       => true,
 		'optimize_video_preload'        => true,
+		'deduplicate_uploads'           => false,
 	);
 }
 
@@ -472,6 +473,80 @@ function svopt_resolve_upload_path( $rel_path, $must_exist = true ) {
 	}
 
 	return $candidate;
+}
+
+/**
+ * Compute a fast sampled content fingerprint for a local video file.
+ *
+ * Format: "<exact_filesize>:<sha256>". Files up to 192 KB are hashed in full; larger files
+ * hash the first 64 KB, middle 64 KB, and last 64 KB concatenated so multi-GB uploads
+ * fingerprint in ~1-2 ms without loading the file into memory.
+ *
+ * @param string $abs_path Absolute path to local video file.
+ * @return string Fingerprint string or empty string on failure.
+ */
+function svopt_compute_video_fingerprint( $abs_path ) {
+	if ( ! is_string( $abs_path ) || '' === $abs_path || ! is_file( $abs_path ) || ! is_readable( $abs_path ) ) {
+		return '';
+	}
+
+	clearstatcache( true, $abs_path );
+	$size = (int) wp_filesize( $abs_path );
+	if ( $size <= 0 ) {
+		return '';
+	}
+
+	$window = 65536;
+
+	// Bounded sampled reads via fopen/fseek/fread; WP_Filesystem::get_contents() would load entire multi-GB videos into memory.
+	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fopen
+	$handle = fopen( $abs_path, 'rb' );
+	if ( ! $handle ) {
+		return '';
+	}
+
+	$read_exact = static function ( $fp, $length ) {
+		$buf = '';
+		while ( strlen( $buf ) < $length && ! feof( $fp ) ) {
+			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fread
+			$chunk = fread( $fp, $length - strlen( $buf ) );
+			if ( false === $chunk || '' === $chunk ) {
+				break;
+			}
+			$buf .= $chunk;
+		}
+		return $buf;
+	};
+
+	$sample_buf = '';
+	$expected   = 0;
+
+	if ( $size <= ( $window * 3 ) ) {
+		$expected   = $size;
+		$sample_buf = $read_exact( $handle, $size );
+	} else {
+		$expected   = $window * 3;
+		$first      = $read_exact( $handle, $window );
+		$mid_offset = (int) floor( ( $size - $window ) / 2 );
+		$end_offset = $size - $window;
+
+		if ( strlen( $first ) === $window && 0 === fseek( $handle, $mid_offset, SEEK_SET ) ) {
+			$middle = $read_exact( $handle, $window );
+			if ( strlen( $middle ) === $window && 0 === fseek( $handle, $end_offset, SEEK_SET ) ) {
+				$last       = $read_exact( $handle, $window );
+				$sample_buf = $first . $middle . $last;
+			}
+		}
+	}
+
+	// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_fclose
+	fclose( $handle );
+
+	if ( $expected <= 0 || strlen( $sample_buf ) !== $expected ) {
+		return '';
+	}
+
+	return $size . ':' . hash( 'sha256', $sample_buf );
 }
 
 /**

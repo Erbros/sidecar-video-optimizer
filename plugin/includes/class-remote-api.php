@@ -1207,8 +1207,13 @@ class SVOPT_Remote_API {
 				if ( 'mp4' === $source_ext ) {
 					$target_rel_path = $source_rel_path;
 				} else {
-					$unique_mp4      = wp_unique_filename( $target_dir_abs, $desired_mp4 );
-					$target_rel_path = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $unique_mp4 ) : $unique_mp4;
+					$desired_rel = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $desired_mp4 ) : $desired_mp4;
+					if ( ! file_exists( trailingslashit( $target_dir_abs ) . $desired_mp4 ) ) {
+						$target_rel_path = $desired_rel;
+					} else {
+						$unique_mp4      = wp_unique_filename( $target_dir_abs, $desired_mp4 );
+						$target_rel_path = '' !== $source_dir_rel ? ( $source_dir_rel . '/' . $unique_mp4 ) : $unique_mp4;
+					}
 				}
 			} else {
 				$target_rel_path = $source_rel_path;

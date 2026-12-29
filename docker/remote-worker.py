@@ -226,7 +226,7 @@ def read_secret_value(env_key, file_env_key):
     return os.environ.get(env_key, "").strip()
 
 
-def normalize_site_url(raw_url, allow_insecure_http=False):
+def normalize_site_url(raw_url, allow_insecure_http=False, env_hint="WP_SITE_1_INSECURE_HTTP"):
     """Normalize and validate WordPress site base URL."""
     url = (raw_url or "").strip().rstrip("/")
     if not url:
@@ -237,7 +237,8 @@ def normalize_site_url(raw_url, allow_insecure_http=False):
         raise ValueError(f"Invalid WordPress URL: {url}")
     if scheme == "http" and not allow_insecure_http:
         raise ValueError(
-            f"Refusing insecure HTTP URL '{url}' without ALLOW_INSECURE_HTTP=true"
+            f"Refusing plain HTTP URL '{url}'. Use https://, or set {env_hint}=\"true\" "
+            f"if this connection runs over an internal Docker network or private VPN."
         )
     return url
 
@@ -326,11 +327,8 @@ def validate_local_uploads_dirs(sites):
                 )
 
 
-def load_sites_from_env(allow_insecure_http=None):
+def load_sites_from_env():
     """Load numbered WP_SITE_<N>_* configs (Local when WP_SITE_<N>_UPLOADS_DIR is set, Remote otherwise)."""
-    if allow_insecure_http is None:
-        allow_insecure_http = parse_bool(os.environ.get("ALLOW_INSECURE_HTTP"), False)
-
     legacy_present = [
         k for k in ("WP_URL", "WP_SECRET", "WP_SECRET_FILE") if os.environ.get(k, "").strip()
     ]
@@ -340,7 +338,13 @@ def load_sites_from_env(allow_insecure_http=None):
             "WP_SITE_1_URL + WP_SITE_1_SECRET (and optional WP_SITE_1_UPLOADS_DIR=/uploads/site1 for Local connections)."
         )
 
-    site_pattern = re.compile(r"^WP_SITE_(\d+)_(URL|SECRET|SECRET_FILE|UPLOADS_DIR)$")
+    if os.environ.get("ALLOW_INSECURE_HTTP", "").strip():
+        raise ValueError(
+            "ALLOW_INSECURE_HTTP was removed. Configure per-site plain HTTP instead: "
+            "WP_SITE_1_INSECURE_HTTP=\"true\" (only on connections that use http://)."
+        )
+
+    site_pattern = re.compile(r"^WP_SITE_(\d+)_(URL|SECRET|SECRET_FILE|UPLOADS_DIR|INSECURE_HTTP)$")
     indices = set()
     for key, val in os.environ.items():
         match = site_pattern.match(key)
@@ -361,6 +365,7 @@ def load_sites_from_env(allow_insecure_http=None):
         sec_key = f"WP_SITE_{idx}_SECRET"
         sec_file_key = f"WP_SITE_{idx}_SECRET_FILE"
         uploads_key = f"WP_SITE_{idx}_UPLOADS_DIR"
+        insecure_key = f"WP_SITE_{idx}_INSECURE_HTTP"
 
         site_url = os.environ.get(url_key, "").strip()
         if not site_url:
@@ -370,7 +375,12 @@ def load_sites_from_env(allow_insecure_http=None):
         if not site_secret:
             raise ValueError(f"{sec_key} (or {sec_file_key}) is required for {url_key}.")
 
-        norm_url = normalize_site_url(site_url, allow_insecure_http=allow_insecure_http)
+        site_insecure_http = parse_bool(os.environ.get(insecure_key), False)
+        norm_url = normalize_site_url(
+            site_url,
+            allow_insecure_http=site_insecure_http,
+            env_hint=insecure_key,
+        )
         if norm_url in seen_urls:
             raise ValueError(
                 f"Duplicate WordPress URL configured in {url_key} and {seen_urls[norm_url]}: {norm_url}"
@@ -401,6 +411,7 @@ def load_sites_from_env(allow_insecure_http=None):
                 "secret": site_secret,
                 "configured_mode": configured_mode,
                 "uploads_dir": uploads_dir,
+                "insecure_http": site_insecure_http,
             }
         )
 

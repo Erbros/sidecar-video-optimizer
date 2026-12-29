@@ -298,7 +298,13 @@ class SVOPT_Editor_Sync {
 		$settings   = svopt_get_settings();
 
 		if ( '' !== $ver ) {
-			$state = ( 'fast_path' === $raw_status ) ? 'fast_path' : 'transcoded';
+			if ( 'deduplicated' === $raw_status ) {
+				$state = 'deduplicated';
+			} elseif ( 'fast_path' === $raw_status ) {
+				$state = 'fast_path';
+			} else {
+				$state = 'transcoded';
+			}
 		} elseif ( 'pending' === $raw_status ) {
 			$state = ( $elapsed >= 300 ) ? 'stale' : 'pending';
 		} elseif ( 'failed' === $raw_status ) {
