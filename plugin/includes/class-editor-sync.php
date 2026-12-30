@@ -291,11 +291,13 @@ class SVOPT_Editor_Sync {
 			}
 		}
 
-		$raw_status = (string) get_post_meta( $attachment_id, '_svopt_opt_status', true );
-		$ver        = (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true );
-		$queued_at  = (int) get_post_meta( $attachment_id, '_svopt_opt_queued_at', true );
-		$elapsed    = $queued_at > 0 ? max( 0, time() - $queued_at ) : 0;
-		$settings   = svopt_get_settings();
+		$raw_status     = (string) get_post_meta( $attachment_id, '_svopt_opt_status', true );
+		$ver            = (string) get_post_meta( $attachment_id, '_svopt_opt_ver', true );
+		$queued_at      = (int) get_post_meta( $attachment_id, '_svopt_opt_queued_at', true );
+		$elapsed        = $queued_at > 0 ? max( 0, time() - $queued_at ) : 0;
+		$settings       = svopt_get_settings();
+		$sidecar_online = $this->is_sidecar_ready( $settings );
+		$latest_job     = null;
 
 		if ( '' !== $ver ) {
 			if ( 'deduplicated' === $raw_status ) {
@@ -306,7 +308,21 @@ class SVOPT_Editor_Sync {
 				$state = 'transcoded';
 			}
 		} elseif ( 'pending' === $raw_status ) {
-			$state = ( $elapsed >= 300 ) ? 'stale' : 'pending';
+			$latest_job = $this->meta_sync->get_latest_job_for_attachment( $attachment_id );
+			$job_status = is_array( $latest_job ) && isset( $latest_job['status'] ) ? (string) $latest_job['status'] : '';
+
+			if ( 'failed' === $job_status ) {
+				$state = 'failed';
+			} elseif ( 'pending' === $job_status ) {
+				$state = 'pending';
+			} elseif ( 'claimed' === $job_status ) {
+				$lease_raw     = isset( $latest_job['lease_expires_at'] ) ? (string) $latest_job['lease_expires_at'] : '';
+				$lease_ts      = '' !== $lease_raw ? (int) strtotime( $lease_raw . ' UTC' ) : 0;
+				$lease_expired = ( $lease_ts > 0 && $lease_ts < time() );
+				$state         = ( $lease_expired && ! $sidecar_online ) ? 'stale' : 'pending';
+			} else {
+				$state = ( ! $sidecar_online && $elapsed >= 300 ) ? 'stale' : 'pending';
+			}
 		} elseif ( 'failed' === $raw_status ) {
 			$state = 'failed';
 		} else {
@@ -316,7 +332,13 @@ class SVOPT_Editor_Sync {
 		$src        = $this->meta_sync->get_versioned_video_url( $attachment_id );
 		$poster_id  = (int) get_post_thumbnail_id( $attachment_id );
 		$poster_url = $poster_id > 0 ? (string) wp_get_attachment_url( $poster_id ) : '';
-		$last_error = ( 'failed' === $state ) ? sanitize_text_field( (string) get_post_meta( $attachment_id, '_svopt_last_error', true ) ) : '';
+		$last_error = '';
+		if ( 'failed' === $state ) {
+			$last_error = sanitize_text_field( (string) get_post_meta( $attachment_id, '_svopt_last_error', true ) );
+			if ( '' === $last_error && is_array( $latest_job ) && ! empty( $latest_job['last_error'] ) ) {
+				$last_error = sanitize_text_field( (string) $latest_job['last_error'] );
+			}
+		}
 
 		return rest_ensure_response(
 			array(
@@ -327,7 +349,7 @@ class SVOPT_Editor_Sync {
 				'poster'              => $poster_url,
 				'poster_id'           => $poster_id,
 				'auto_featured_image' => ! empty( $settings['auto_featured_image'] ),
-				'sidecar_online'      => $this->is_sidecar_ready( $settings ),
+				'sidecar_online'      => $sidecar_online,
 				'elapsed'             => $elapsed,
 				'last_error'          => $last_error,
 			)

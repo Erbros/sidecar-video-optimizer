@@ -241,6 +241,60 @@ class SVOPT_Job_Queue {
 	}
 
 	/**
+	 * Fetch the most recent job row for an attachment ID (or shared relative file path).
+	 *
+	 * @param int    $attachment_id Attachment post ID.
+	 * @param string $rel_path      Optional relative path inside uploads.
+	 * @return array<string, mixed>|null
+	 */
+	public function get_latest_job_for_attachment( $attachment_id, $rel_path = '' ) {
+		global $wpdb;
+
+		$attachment_id = (int) $attachment_id;
+		if ( $attachment_id <= 0 || ! $this->maybe_install_table() ) {
+			return null;
+		}
+
+		$rel_path = ltrim( str_replace( '\\', '/', (string) $rel_path ), '/' );
+		if ( '' !== $rel_path && false !== strpos( $rel_path, '..' ) ) {
+			$rel_path = '';
+		}
+
+		$table = $this->get_table_name();
+
+		if ( '' !== $rel_path ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$row = $wpdb->get_row(
+				$wpdb->prepare(
+					'SELECT id, status, lease_expires_at, last_error FROM %i
+					 WHERE (attachment_id = %d OR rel_path = %s)
+					 ORDER BY id DESC
+					 LIMIT 1',
+					$table,
+					$attachment_id,
+					$rel_path
+				),
+				ARRAY_A
+			);
+		} else {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+			$row = $wpdb->get_row(
+				$wpdb->prepare(
+					'SELECT id, status, lease_expires_at, last_error FROM %i
+					 WHERE attachment_id = %d
+					 ORDER BY id DESC
+					 LIMIT 1',
+					$table,
+					$attachment_id
+				),
+				ARRAY_A
+			);
+		}
+
+		return is_array( $row ) ? $row : null;
+	}
+
+	/**
 	 * Enqueue all unprocessed video attachments (and mark untracked ones pending) for remote workers.
 	 *
 	 * @return int Number of attachments queued.

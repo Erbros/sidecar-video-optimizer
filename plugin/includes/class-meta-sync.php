@@ -1852,6 +1852,29 @@ class SVOPT_Meta_Sync {
 	}
 
 	/**
+	 * Return the latest queue job row for an attachment (following any in-flight deduplication leader).
+	 *
+	 * @param int $attachment_id Video attachment post ID.
+	 * @return array<string, mixed>|null
+	 */
+	public function get_latest_job_for_attachment( $attachment_id ) {
+		if ( ! $this->job_queue ) {
+			return null;
+		}
+
+		$attachment_id = (int) $attachment_id;
+		if ( $attachment_id <= 0 ) {
+			return null;
+		}
+
+		$leader_id = (int) get_post_meta( $attachment_id, '_svopt_dedup_pending_of', true );
+		$target_id = $leader_id > 0 ? $leader_id : $attachment_id;
+		$rel_path  = (string) get_post_meta( $target_id, '_wp_attached_file', true );
+
+		return $this->job_queue->get_latest_job_for_attachment( $target_id, $rel_path );
+	}
+
+	/**
 	 * Read live worker heartbeat and runtime status reported over the REST API.
 	 *
 	 * @return array<string, mixed>

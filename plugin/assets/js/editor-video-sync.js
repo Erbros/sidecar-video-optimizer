@@ -56,6 +56,8 @@
 				return __( 'Deduplicated (reused existing MP4)', 'sidecar-video-optimizer' );
 			case 'stale':
 				return __( 'Timed out — check sidecar', 'sidecar-video-optimizer' );
+			case 'failed':
+				return __( 'Optimization failed', 'sidecar-video-optimizer' );
 			default:
 				return __( 'Not optimized', 'sidecar-video-optimizer' );
 		}
@@ -164,6 +166,10 @@
 			var sidecarOnline = sidecarTuple[ 0 ];
 			var setSidecarOnline = sidecarTuple[ 1 ];
 
+			var errorTuple = useState( '' );
+			var lastError = errorTuple[ 0 ];
+			var setLastError = errorTuple[ 1 ];
+
 			var pollTuple = useState( 0 );
 			var pollTrigger = pollTuple[ 0 ];
 			var setPollTrigger = pollTuple[ 1 ];
@@ -181,6 +187,7 @@
 							setStatus( null );
 							setVersion( '' );
 							setElapsed( 0 );
+							setLastError( '' );
 							setAllowRawPreview( false );
 						}
 						return undefined;
@@ -228,6 +235,7 @@
 						setStatus( data.status );
 						setVersion( nextVer );
 						setElapsed( data.elapsed || 0 );
+						setLastError( '' );
 
 						var applyKey = data.id + '|' + nextVer;
 						var updates = {};
@@ -304,6 +312,7 @@
 								if ( data.status === 'pending' ) {
 									wasPendingRef.current = true;
 									setStatus( 'pending' );
+									setLastError( '' );
 									setElapsed( data.elapsed || 0 );
 									scheduleNext( computeDelay( data.elapsed || 0, nextSidecarOnline ) );
 								} else if (
@@ -313,9 +322,17 @@
 								) {
 									applyCompletedState( data );
 								} else if ( data.status === 'stale' ) {
+									wasPendingRef.current = true;
+									wasBlobRef.current = false;
+									setStatus( 'stale' );
+									setElapsed( data.elapsed || 0 );
+									scheduleNext( config.maxPollIntervalMs || 10000 );
+								} else if ( data.status === 'failed' ) {
+									wasPendingRef.current = false;
 									wasBlobRef.current = false;
 									finished = true;
-									setStatus( 'stale' );
+									setStatus( 'failed' );
+									setLastError( typeof data.last_error === 'string' ? data.last_error : '' );
 									setElapsed( data.elapsed || 0 );
 								} else {
 									wasBlobRef.current = false;
@@ -380,7 +397,10 @@
 								PanelBody,
 								{
 									title: __( 'Sidecar Video Optimizer', 'sidecar-video-optimizer' ),
-									initialOpen: effectiveStatus === 'pending' || effectiveStatus === 'stale',
+									initialOpen:
+										effectiveStatus === 'pending' ||
+										effectiveStatus === 'stale' ||
+										effectiveStatus === 'failed',
 								},
 								createElement(
 									'p',
@@ -388,6 +408,16 @@
 									createElement( 'strong', null, __( 'Status: ', 'sidecar-video-optimizer' ) ),
 									formatStatusLabel( inspectorStatus, sidecarOnline )
 								),
+								effectiveStatus === 'failed' && lastError
+									? createElement(
+											Notice,
+											{
+												status: 'error',
+												isDismissible: false,
+											},
+											lastError
+									  )
+									: null,
 								effectiveStatus === 'pending' && allowRawPreview
 									? createElement(
 											Notice,
@@ -401,7 +431,10 @@
 											)
 									  )
 									: null,
-								effectiveStatus === 'pending' || effectiveStatus === 'stale' || effectiveStatus === 'idle'
+								effectiveStatus === 'pending' ||
+									effectiveStatus === 'stale' ||
+									effectiveStatus === 'failed' ||
+									effectiveStatus === 'idle'
 									? createElement(
 											Button,
 											{

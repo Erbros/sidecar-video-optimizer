@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 4.2.0
+Stable tag: 4.2.1
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -76,6 +76,9 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 4.2.1 =
+* Fixed a false 5-minute `Timed out — check sidecar` status in the Gutenberg Video block when videos wait in the queue or run longer HDR/CPU encodes: the editor now checks active job leases and sidecar heartbeat status instead of a fixed 300-second timer, keeps polling gently so finished videos still update automatically, and surfaces failed job errors in the block sidebar.
 
 = 4.2.0 =
 * Added automatic **HDR / Dolby Vision to BT.709 SDR tone-mapping** in the sidecar container so 10-bit iPhone HLG, HDR10 (PQ), and Dolby Vision videos render with natural contrast and color across all browsers instead of looking washed out or overexposed.
@@ -172,6 +175,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 4.2.1 =
+Fixes a false 5-minute "Timed out — check sidecar" status in the Gutenberg Video block during queued uploads or longer HDR/CPU encodes, and surfaces job failure messages in the block sidebar.
 
 = 4.2.0 =
 Adds automatic iPhone HDR / Dolby Vision to SDR tone-mapping, prevents compact VP9/AV1/HEVC clips from ballooning in size when converted to H.264, and replaces the sidecar's Bash transcoding wrapper with a faster Python engine (update the Docker image to 4.2.0 / latest).
