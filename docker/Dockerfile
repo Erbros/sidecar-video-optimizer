@@ -8,7 +8,6 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
-        jq \
         gosu \
         util-linux \
         coreutils \
@@ -24,9 +23,11 @@ RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
             intel-media-va-driver-non-free \
             i965-va-driver-shaders; \
     fi \
+    && ffmpeg -hide_banner -filters | grep -q '\bzscale\b' \
+    && ffmpeg -hide_banner -filters | grep -q '\btonemap\b' \
     && rm -rf /var/lib/apt/lists/*
 
-COPY entrypoint.sh watch-videos.sh remote-worker.py /usr/local/bin/
+COPY entrypoint.sh transcoder.py remote-worker.py /usr/local/bin/
 
 ARG SVOPT_WORKER_VERSION=dev
 

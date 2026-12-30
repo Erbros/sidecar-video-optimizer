@@ -2,7 +2,10 @@
 
 Automatically convert uploaded WordPress videos into smaller, universally playable MP4 files and generate poster images — powered by your own Docker container instead of paid cloud APIs.
 
-> **Two parts work together:** You install the **[WordPress plugin](https://wordpress.org/plugins/sidecar-video-optimizer/)** and run the companion **Docker container** (`ghcr.io/erbros/sidecar-video-optimizer:latest`, available for both `linux/amd64` and `linux/arm64`). One container can serve one or many WordPress sites in any mix of **Local** (direct file access on the same server) and **Remote** (over HTTPS) connections.
+> **Read before installing:**
+> - **Read the setup guide carefully — companion Docker container required:** Installing the **[WordPress plugin](https://wordpress.org/plugins/sidecar-video-optimizer/)** alone does not transcode videos. You must pair it with the companion Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`, `linux/amd64` + `linux/arm64`), which can serve one or many WordPress sites in any mix of **Local** (direct file access on the same server) and **Remote** (over HTTPS) connections.
+> - **No backups of original videos:** To save disk space, optimized `.mp4` files **permanently replace** your uploaded source videos on disk. Keep your own backups of irreplaceable master recordings (especially before lowering bitrate/quality settings or enabling destructive options such as *Remove All Audio Tracks*).
+> - **Self-hosted progressive MP4 delivery:** Videos are served directly from your WordPress host rather than third-party clouds — ideal for privacy/GDPR-conscious sites and moderate traffic, not a substitute for a dedicated video CDN on high-concurrency viral traffic.
 
 - **WordPress.org Plugin Page:** <https://wordpress.org/plugins/sidecar-video-optimizer/>
 - **Source & Issues:** <https://github.com/Erbros/sidecar-video-optimizer>
@@ -12,8 +15,8 @@ Automatically convert uploaded WordPress videos into smaller, universally playab
 ## What It Does
 
 1. **Upload videos normally in WordPress** — works from the Media Library and directly inside the Gutenberg Video block (supports `.mp4`, `.mov`, `.m4v`, `.webm`, `.mkv`, `.avi`, and more).
-2. **Automatic optimization in the background** — the Docker container converts large, incompatible, or poorly compressed videos (such as iPhone HEVC `.mov` files or high-bitrate screen recordings) into web-friendly H.264 MP4s (`yuv420p`, BT.709 color, `+faststart`, stereo 48 kHz AAC audio) capped to your chosen resolution, bitrate, frame rate, and preset (plus optional silent mode).
-3. **Never wastes space or bandwidth** — already-optimal videos are approved without re-encoding (`fast_path`), an automatic size guard ensures a re-encoded video never replaces a smaller original, and optional **upload deduplication** (off by default) reuses existing optimized MP4s and posters with reference-counted delete safety when identical videos are uploaded again.
+2. **Automatic optimization in the background** — the Docker container converts large, incompatible, or poorly compressed videos (such as iPhone HEVC/HDR `.mov` files or high-bitrate screen recordings) into web-friendly H.264 MP4s (`yuv420p`, BT.709 color, `+faststart`, stereo 48 kHz AAC audio), automatically tone-mapping 10-bit HDR / Dolby Vision clips to natural BT.709 SDR color and capping resolution, bitrate, frame rate, and preset (plus optional silent mode).
+3. **Never wastes space or bandwidth** — already-optimal videos are approved without re-encoding (`fast_path`), compact VP9/AV1/HEVC uploads cap transcode bitrates proportionally so they do not balloon in size, an automatic size guard ensures a re-encoded H.264 video never replaces a smaller original, and optional **upload deduplication** (off by default) reuses existing optimized MP4s and posters with reference-counted delete safety when identical videos are uploaded again.
 4. **Automatic poster & featured images** — extracts a `-poster.jpg` thumbnail frame, inherits the original video's date and author, and optionally sets it as the post's Featured Image when unset.
 5. **Live WordPress sync** — updates attachment metadata, refreshes video blocks automatically while you edit, shows optimization status and storage savings in the Media Library, and prevents stale browser caches with `?v=<size>-<mtime>`.
 

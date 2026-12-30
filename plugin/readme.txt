@@ -4,7 +4,7 @@ Tags: video, ffmpeg, docker, optimization, mp4
 Requires at least: 6.2
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 4.1.0
+Stable tag: 4.2.0
 License: GPLv3 or later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -14,9 +14,12 @@ Automatically optimize uploaded WordPress videos to H.264 MP4 and generate poste
 
 **Sidecar Video Optimizer** automatically converts heavy or incompatible uploaded videos (like large iPhone `.mov` clips or screen recordings) into smaller, web-ready H.264 MP4 files and creates poster images—without slowing down your web server or paying for third-party video APIs.
 
-= Important: Companion Docker Container Required =
+= Please Read Before Installing =
 
-WordPress and PHP cannot transcode video on their own. **To optimize videos, this plugin must be paired with our free, open-source Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).**
+Please read the setup documentation carefully before activating this plugin:
+
+* **Companion Docker Container Required:** WordPress and PHP cannot transcode video on their own. **This plugin will not optimize videos until you pair it with our free, open-source Docker container (`ghcr.io/erbros/sidecar-video-optimizer:latest`).**
+* **No Backups of Original Video Files:** To save disk space, optimized `.mp4` files **permanently replace** the uploaded source files in `wp-content/uploads/`. Keep your own backups of important master recordings—especially before lowering quality limits or enabling destructive options such as *Remove All Audio Tracks*.
 
 You can run the sidecar container in either of two modes:
 
@@ -27,8 +30,8 @@ If the container is offline, WordPress uploads still work normally and videos wa
 
 = Key Features =
 
-* **Plays Everywhere:** Converts videos to universally supported H.264 MP4 (`yuv420p`, BT.709 color, `+faststart`) with 48 kHz stereo AAC audio and fixes mobile rotation quirks.
-* **Smaller Files, Never Bigger:** Caps resolution (default 1080p) and bitrate (default 6 Mbps), skips already-optimal videos (`fast_path`), and never replaces an original file with a larger transcode.
+* **Plays Everywhere:** Converts videos to universally supported H.264 MP4 (`yuv420p`, BT.709 color, `+faststart`) with 48 kHz stereo AAC audio, tone-maps 10-bit iPhone HDR / Dolby Vision clips to natural BT.709 SDR color, and fixes mobile rotation quirks.
+* **Smaller Files, Never Bigger:** Caps resolution (default 1080p) and bitrate (default 6 Mbps), caps transcode bitrates proportionally for already-compact VP9/AV1/HEVC uploads so they do not balloon in size, skips already-optimal videos (`fast_path`), and never replaces an original file with a larger transcode.
 * **Works Across Networks (Remote Mode):** Connects securely over HTTPS using HMAC-SHA256 authentication, uploads finished videos back in small chunks, and supports multiple WordPress sites from one sidecar container.
 * **Fast Remote Pre-Check:** Checks MP4 headers in WordPress before transferring files, skipping full downloads/uploads for already-optimized videos.
 * **Hardware Acceleration + CPU Fallback:** Supports Intel Quick Sync (VAAPI), AMD Radeon (VAAPI), and NVIDIA NVENC on `amd64` with automatic `libx264` CPU fallback (`amd64` and `arm64`).
@@ -73,6 +76,12 @@ No. All video processing happens exclusively on hardware you control—either on
 Video uploads continue normally without errors. Newly uploaded videos are queued safely in WordPress's database job queue (in both Local and Remote modes) and will automatically be processed once the container comes back online.
 
 == Changelog ==
+
+= 4.2.0 =
+* Added automatic **HDR / Dolby Vision to BT.709 SDR tone-mapping** in the sidecar container so 10-bit iPhone HLG, HDR10 (PQ), and Dolby Vision videos render with natural contrast and color across all browsers instead of looking washed out or overexposed.
+* Added **source-relative bitrate capping for compact non-H.264 uploads** (VP9 `.webm`, AV1, HEVC) so low-bitrate modern clips stay compact when converted to H.264 instead of expanding toward the configured max bitrate ceiling.
+* Rebuilt the sidecar container's video inspection and transcoding engine in unit-tested Python (`transcoder.py`), retiring the legacy 2,000-line Bash script and `jq` runtime dependency for faster probing and job execution (fully compatible with existing v4.0+ WordPress plugins and Compose setups).
+* Clarified upfront setup and no-backup warnings at the top of the documentation.
 
 = 4.1.0 =
 * Added optional **Deduplicate Identical Video Uploads** setting (off by default): identical uploads reuse the existing optimized MP4 and poster instead of being processed again, including uploads that arrive while the first copy is still being optimized. Deleting one shared Media Library item is safe while the plugin is active; if the plugin is later deactivated or uninstalled, deleting one shared item deletes the file for the others.
@@ -163,6 +172,9 @@ Video uploads continue normally without errors. Newly uploaded videos are queued
 * Initial release with Local Sidecar Mode, multi-arch (`amd64`/`arm64`) Docker container, Intel VAAPI + `libx264` encoding, live Gutenberg block sync, Media Library status column, configurable video formats, and automatic reboot recovery.
 
 == Upgrade Notice ==
+
+= 4.2.0 =
+Adds automatic iPhone HDR / Dolby Vision to SDR tone-mapping, prevents compact VP9/AV1/HEVC clips from ballooning in size when converted to H.264, and replaces the sidecar's Bash transcoding wrapper with a faster Python engine (update the Docker image to 4.2.0 / latest).
 
 = 4.1.0 =
 Adds optional upload deduplication and keeps original video extensions until optimization finishes. Docker users: ALLOW_INSECURE_HTTP is replaced by per-site WP_SITE_N_INSECURE_HTTP when updating the image.

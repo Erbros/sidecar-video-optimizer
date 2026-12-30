@@ -21,11 +21,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+import transcoder
+
 
 REST_NAMESPACE = "/sidecar-video-optimizer/v1"
 DEFAULT_WORK_DIR = "/tmp/svopt-work"
 DEFAULT_UPLOADS_DIR = "/uploads"
-DEFAULT_WATCH_SCRIPT = "/usr/local/bin/watch-videos.sh"
 DEFAULT_POLL_INTERVAL = 15
 DEFAULT_POLL_IDLE_INTERVAL = 45
 LOCAL_POLL_INTERVAL = 3
@@ -38,8 +43,6 @@ MIN_PLUGIN_VERSION = "4.0.0"
 VERSION_WARN_REPEAT_SEC = 300
 
 STOP_EVENT = threading.Event()
-ACTIVE_CHILD = None
-ACTIVE_CHILD_LOCK = threading.Lock()
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -350,7 +353,7 @@ def load_sites_from_env():
         match = site_pattern.match(key)
         if not match:
             continue
-        if not str(val or "").strip():
+        if not val.strip():
             continue
         idx = int(match.group(1))
         if idx <= 0:
@@ -425,115 +428,13 @@ def load_sites_from_env():
     return sites
 
 
-_HW_ACCEL_CACHE = None
-
-
 def detect_vaapi_available():
-    enable_vaapi = parse_bool(os.environ.get("ENABLE_VAAPI"), True)
-    vaapi_device = os.environ.get("VAAPI_DEVICE", "/dev/dri/renderD128")
-    if not enable_vaapi or not os.path.exists(vaapi_device):
-        return False
-    return os.access(vaapi_device, os.R_OK | os.W_OK)
+    return transcoder.detect_vaapi_available()
 
 
 def detect_hw_accel():
     """Detect available GPU acceleration (NVIDIA NVENC, Intel/AMD VAAPI, or CPU libx264)."""
-    global _HW_ACCEL_CACHE
-    if _HW_ACCEL_CACHE is not None:
-        return dict(_HW_ACCEL_CACHE)
-
-    vaapi_ok = detect_vaapi_available()
-    vaapi_device = os.environ.get("VAAPI_DEVICE", "/dev/dri/renderD128")
-    vaapi_vendor = "unknown"
-
-    if vaapi_ok:
-        vaapi_vendor = "generic"
-        if shutil.which("vainfo"):
-            try:
-                res = subprocess.run(
-                    ["vainfo", "--display", "drm", "--device", vaapi_device],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-                lower = (res.stdout or "").lower()
-                if any(tok in lower for tok in ("intel", "ihd", "i965")):
-                    vaapi_vendor = "intel"
-                elif any(tok in lower for tok in ("amd", "radeon", "radeonsi", "mesa gallium")):
-                    vaapi_vendor = "amd"
-            except Exception:
-                pass
-
-    nvenc_ok = False
-    enable_nvenc = os.environ.get("ENABLE_NVENC", "auto").strip().lower()
-    if enable_nvenc not in ("false", "0", "no"):
-        nv_hint = (
-            enable_nvenc in ("true", "1", "yes")
-            or os.path.exists("/dev/nvidia0")
-            or os.path.exists("/dev/nvidiactl")
-            or (os.environ.get("NVIDIA_VISIBLE_DEVICES", "").strip().lower() not in ("", "none", "void"))
-        )
-        if nv_hint and shutil.which("ffmpeg"):
-            try:
-                enc = subprocess.run(
-                    ["ffmpeg", "-hide_banner", "-encoders"],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
-                if "h264_nvenc" in (enc.stdout or ""):
-                    probe = subprocess.run(
-                        [
-                            "ffmpeg",
-                            "-nostdin",
-                            "-v",
-                            "error",
-                            "-f",
-                            "lavfi",
-                            "-i",
-                            "color=c=black:s=256x256:d=0.1:r=10",
-                            "-frames:v",
-                            "1",
-                            "-pix_fmt",
-                            "yuv420p",
-                            "-c:v",
-                            "h264_nvenc",
-                            "-f",
-                            "null",
-                            "-",
-                        ],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=10,
-                        check=False,
-                    )
-                    nvenc_ok = probe.returncode == 0
-            except Exception:
-                pass
-
-    if nvenc_ok:
-        label = "NVIDIA NVENC"
-    elif vaapi_ok:
-        if vaapi_vendor == "intel":
-            label = "Intel VAAPI"
-        elif vaapi_vendor == "amd":
-            label = "AMD VAAPI"
-        else:
-            label = "VAAPI"
-    else:
-        label = "CPU libx264"
-
-    _HW_ACCEL_CACHE = {
-        "nvenc_available": nvenc_ok,
-        "vaapi_available": vaapi_ok,
-        "vaapi_vendor": vaapi_vendor,
-        "hw_accel_label": label,
-    }
-    return dict(_HW_ACCEL_CACHE)
+    return transcoder.detect_hw_accel()
 
 
 def resolve_worker_id():
@@ -606,7 +507,7 @@ def request_json(site, method, rest_route, payload=None, worker_id="remote-worke
         try:
             err_body = exc.read().decode("utf-8", errors="replace")[:400] if exc.fp is not None else str(exc.reason)
         except Exception:
-            err_body = str(exc.reason)
+            err_body = f"{exc.reason}"
         raise RuntimeError(f"HTTP {exc.code} on {rest_route}: {err_body}") from exc
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Network error on {rest_route}: {exc.reason}") from exc
@@ -683,7 +584,7 @@ def upload_chunk_with_retry(site, job_id, chunk_index, chunk_total, chunk_bytes,
                 try:
                     err_body = exc.read().decode("utf-8", errors="replace")[:300] if exc.fp is not None else str(exc.reason)
                 except Exception:
-                    err_body = str(exc.reason)
+                    err_body = f"{exc.reason}"
                 raise RuntimeError(f"Chunk {chunk_index + 1}/{chunk_total} rejected (HTTP {exc.code}): {err_body}") from exc
             if attempt < 3 and not STOP_EVENT.is_set():
                 time.sleep(2 * attempt)
@@ -709,7 +610,7 @@ def compute_head_sha256(path, max_bytes=4096):
     return hashlib.sha256(data).hexdigest()
 
 
-def run_job_heartbeat(site, job_id, status_file, worker_id, stop_flag):
+def run_job_heartbeat(site, job_id, status_source, worker_id, stop_flag):
     """Periodically renew the job lease and report current transcoding codec to WP dashboard."""
     rest_route = f"{REST_NAMESPACE}/worker/jobs/{job_id}/heartbeat"
     interval = max(1, int(os.environ.get("JOB_HEARTBEAT_SECONDS", DEFAULT_JOB_HEARTBEAT_SEC)))
@@ -718,14 +619,24 @@ def run_job_heartbeat(site, job_id, status_file, worker_id, stop_flag):
             break
         current_codec = ""
         current_file = ""
-        try:
-            if os.path.exists(status_file):
-                with open(status_file, "r", encoding="utf-8") as fh:
-                    status_data = json.load(fh)
-                    current_codec = str(status_data.get("current_codec", ""))
-                    current_file = str(status_data.get("current_file", ""))
-        except (OSError, ValueError):
-            pass
+        if isinstance(status_source, dict):
+            lock = status_source.get("lock")
+            if lock is not None:
+                with lock:
+                    current_codec = str(status_source.get("current_codec", ""))
+                    current_file = str(status_source.get("current_file", ""))
+            else:
+                current_codec = str(status_source.get("current_codec", ""))
+                current_file = str(status_source.get("current_file", ""))
+        elif isinstance(status_source, str):
+            try:
+                if os.path.exists(status_source):
+                    with open(status_source, "r", encoding="utf-8") as fh:
+                        status_data = json.load(fh)
+                        current_codec = str(status_data.get("current_codec", ""))
+                        current_file = str(status_data.get("current_file", ""))
+            except (OSError, ValueError):
+                pass
 
         hw = detect_hw_accel()
         try:
@@ -751,72 +662,11 @@ def run_job_heartbeat(site, job_id, status_file, worker_id, stop_flag):
 
 def build_sanitized_child_env(overrides=None):
     """Return a copy of os.environ with WordPress shared secrets stripped so FFmpeg cannot read them."""
-    secret_pattern = re.compile(r"^WP_(?:SITE_\d+_)?SECRET(?:_FILE)?$", re.IGNORECASE)
-    clean_env = {k: v for k, v in os.environ.items() if not secret_pattern.match(k)}
-    if overrides:
-        clean_env.update(overrides)
-    return clean_env
-
-
-def transcode_with_watch_script(uploads_root, input_path, site_settings, watch_script, state_dir=None):
-    """Run watch-videos.sh --process-once against uploads_root using an isolated state_dir."""
-    uploads_root = os.path.realpath(uploads_root)
-    if state_dir:
-        state_dir = os.path.realpath(state_dir)
-    else:
-        state_dir = os.path.join(uploads_root, ".svopt")
-    os.makedirs(state_dir, exist_ok=True)
-    config_file = os.path.join(state_dir, "config.json")
-    queue_file = os.path.join(state_dir, "queue")
-    processed_log = os.path.join(state_dir, "processed.log")
-    status_file = os.path.join(state_dir, "status.json")
-
-    with open(config_file, "w", encoding="utf-8") as fh:
-        json.dump(site_settings or {}, fh)
-
-    env = build_sanitized_child_env(
-        {
-            "UPLOADS_DIR": uploads_root,
-            "STATE_DIR": state_dir,
-            "CONFIG_FILE": config_file,
-            "QUEUE_FILE": queue_file,
-            "PROCESSED_LOG": processed_log,
-            "STATUS_FILE": status_file,
-            "SETTLE_SECONDS": "0",
-        }
-    )
-
-    global ACTIVE_CHILD
-    proc = subprocess.Popen([watch_script, "--process-once", "--force-sync", input_path], env=env)
-    with ACTIVE_CHILD_LOCK:
-        ACTIVE_CHILD = proc
-    try:
-        rc = proc.wait()
-    finally:
-        with ACTIVE_CHILD_LOCK:
-            ACTIVE_CHILD = None
-
-    if rc != 0:
-        raise RuntimeError(f"Transcoder exited with status {rc}")
-
-    if not os.path.exists(queue_file):
-        raise RuntimeError("Transcoder completed without producing a queue metadata entry")
-
-    job_result = None
-    with open(queue_file, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if line:
-                job_result = json.loads(line)
-
-    if not isinstance(job_result, dict) or not job_result.get("rel_path"):
-        raise RuntimeError("Invalid transcoder queue metadata payload")
-
-    return job_result
+    return transcoder.build_sanitized_child_env(overrides)
 
 
 def compute_poster_timestamp(duration, poster_percent):
-    """Compute poster extraction timestamp in seconds matching watch-videos.sh."""
+    """Compute poster extraction timestamp in seconds."""
     try:
         dur = float(duration or 0)
     except (TypeError, ValueError):
@@ -1102,20 +952,25 @@ def extract_poster_local(input_abs, poster_abs, duration, poster_percent, timeou
                 pass
 
 
-def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode="remote", uploads_dir=""):
+def process_single_job(site, job, worker_id, work_dir, worker_mode="remote", uploads_dir=""):
     """Process one claimed job in either Local Mode (direct mounted uploads I/O) or Remote Mode (HTTP transfer)."""
     job_id = int(job["id"])
     is_local = worker_mode == "local"
     site_tag = hashlib.sha256(site["url"].encode("utf-8")).hexdigest()[:8]
     scratch_dir = os.path.realpath(os.path.join(work_dir, f"job-{site_tag}-{job_id}"))
-    state_dir = os.path.join(scratch_dir, "state")
-    status_file = os.path.join(state_dir, "status.json")
 
     shutil.rmtree(scratch_dir, ignore_errors=True)
-    os.makedirs(state_dir, exist_ok=True)
+    if not is_local:
+        os.makedirs(scratch_dir, exist_ok=True)
 
     hb_stop = threading.Event()
     hb_thread = None
+    job_status = {"lock": threading.Lock(), "current_file": "", "current_codec": ""}
+
+    def update_job_status(_state, current_file, current_codec):
+        with job_status["lock"]:
+            job_status["current_file"] = current_file
+            job_status["current_codec"] = current_codec
 
     try:
         rel_path = str(job["rel_path"]).lstrip("/")
@@ -1243,12 +1098,19 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
 
         hb_thread = threading.Thread(
             target=run_job_heartbeat,
-            args=(site, job_id, status_file, worker_id, hb_stop),
+            args=(site, job_id, job_status, worker_id, hb_stop),
             daemon=True,
         )
         hb_thread.start()
 
-        result = transcode_with_watch_script(uploads_root, local_input, site_settings, watch_script, state_dir=state_dir)
+        result = transcoder.process_video(
+            local_input,
+            raw_settings=site_settings,
+            uploads_dir=uploads_root,
+            status_callback=update_job_status,
+        )
+        if not isinstance(result, dict) or not result.get("rel_path"):
+            raise RuntimeError("Transcoder completed without producing a result (unsupported file, no video stream, or optimization disabled)")
 
         out_rel_path = str(result["rel_path"]).lstrip("/")
         out_abs_path = safe_join_under(uploads_root, out_rel_path)
@@ -1271,7 +1133,7 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
             else:
                 server_cap = int(job.get("max_chunk_bytes") or DEFAULT_CHUNK_BYTES)
                 chunk_size = max(65536, min(server_cap, DEFAULT_CHUNK_BYTES))
-                chunk_total = max(1, int(math.ceil(total_size / float(chunk_size))))
+                chunk_total = max(1, math.ceil(total_size / float(chunk_size)))
 
                 log_msg(
                     "INFO",
@@ -1355,7 +1217,7 @@ def process_single_job(site, job, worker_id, work_dir, watch_script, worker_mode
         shutil.rmtree(scratch_dir, ignore_errors=True)
 
 
-def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, cycle_state=None):
+def run_poll_cycle(sites, worker_id, started_at, work_dir, cycle_state=None):
     """Heartbeat due sites, detect duplicate sites/mounts, and claim/process at most one job per site pass."""
     processed_any = False
     has_local_site = False
@@ -1527,7 +1389,6 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, cycle_s
                 job,
                 worker_id,
                 work_dir,
-                watch_script,
                 worker_mode=site_mode,
                 uploads_dir=site_uploads_dir,
             )
@@ -1543,9 +1404,7 @@ def run_poll_cycle(sites, worker_id, started_at, work_dir, watch_script, cycle_s
 def handle_signal(signum, _frame):
     log_msg("INFO", f"Received signal {signum}, shutting down cleanly...")
     STOP_EVENT.set()
-    with ACTIVE_CHILD_LOCK:
-        if ACTIVE_CHILD is not None and ACTIVE_CHILD.poll() is None:
-            ACTIVE_CHILD.terminate()
+    transcoder.terminate_active_process()
 
 
 def main():
@@ -1560,7 +1419,6 @@ def main():
 
     worker_id = resolve_worker_id()
     work_dir = DEFAULT_WORK_DIR
-    watch_script = os.environ.get("WATCH_SCRIPT", DEFAULT_WATCH_SCRIPT)
     started_at = int(time.time())
 
     os.makedirs(work_dir, exist_ok=True)
@@ -1601,7 +1459,6 @@ def main():
                 worker_id,
                 started_at,
                 work_dir,
-                watch_script,
                 cycle_state=cycle_state,
             )
             if STOP_EVENT.is_set():

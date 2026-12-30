@@ -471,6 +471,7 @@ class SVOPT_Upload_Handler {
 			in_array( $avc_profile, array( 66, 77, 88, 100 ), true ) &&
 			empty( $info['rotated'] ) &&
 			empty( $info['full_range_color'] ) &&
+			empty( $info['hdr_color'] ) &&
 			$width > 0 && $height > 0 &&
 			0 === ( $width % 2 ) && 0 === ( $height % 2 ) &&
 			$width <= $max_w && $height <= $max_h &&
@@ -527,6 +528,7 @@ class SVOPT_Upload_Handler {
 			'avc_profile'       => 0,
 			'rotated'           => false,
 			'full_range_color'  => false,
+			'hdr_color'         => false,
 			'has_audio'         => false,
 			'audio_codec'       => '',
 			'audio_channels'    => 0,
@@ -791,9 +793,15 @@ class SVOPT_Upload_Handler {
 				if ( 'avcC' === $stype && $ssize >= 12 ) {
 					$info['avc_profile'] = ord( $stsd[ $sub_pos + 9 ] );
 				} elseif ( 'colr' === $stype && $ssize >= 19 && 'nclx' === substr( $stsd, $sub_pos + 8, 4 ) ) {
+					$trc_parts = unpack( 'ntrc', substr( $stsd, $sub_pos + 14, 2 ) );
+					if ( is_array( $trc_parts ) && in_array( (int) $trc_parts['trc'], array( 15, 16, 18 ), true ) ) {
+						$info['hdr_color'] = true;
+					}
 					if ( 0 !== ( ord( $stsd[ $sub_pos + 18 ] ) & 0x80 ) ) {
 						$info['full_range_color'] = true;
 					}
+				} elseif ( in_array( $stype, array( 'dvcC', 'dvvC', 'dvwC' ), true ) ) {
+					$info['hdr_color'] = true;
 				}
 				$sub_pos += $ssize;
 			}

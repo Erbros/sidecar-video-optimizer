@@ -19,11 +19,11 @@ import unittest
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 REMOTE_WORKER_PATH = os.path.join(REPO_ROOT, "docker", "remote-worker.py")
-WATCH_SCRIPT_PATH = os.path.join(REPO_ROOT, "docker", "watch-videos.sh")
 
 
 def load_worker_module():
     spec = importlib.util.spec_from_file_location("remote_worker", REMOTE_WORKER_PATH)
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -74,7 +74,7 @@ class MockWordPressState:
 
 def make_handler(state):
     class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, fmt, *args):
+        def log_message(self, format, *args):  # noqa: A002
             return
 
         def _send_json(self, status_code, payload):
@@ -734,7 +734,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             work_dir = os.path.join(self.tmpdir, "work")
             os.makedirs(work_dir, exist_ok=True)
 
-            ran = WORKER.run_poll_cycle(sites, "ci-worker", int(time.time()), work_dir, WATCH_SCRIPT_PATH)
+            ran = WORKER.run_poll_cycle(sites, "ci-worker", int(time.time()), work_dir)
             self.assertTrue(ran)
             self.assertEqual(sites[0]["name"], "alpha.example.org")
             self.assertEqual(sites[1]["name"], "beta.example.org/news")
@@ -745,6 +745,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             self.assertEqual(state1.completed["status"], "transcoded")
             self.assertEqual(state1.completed["source_codec"], "h264")
             self.assertGreaterEqual(len(state1.chunks), 2)
+            assert state1.assembled_path is not None
             self.assertTrue(os.path.isfile(state1.assembled_path))
 
             probe_json = subprocess.check_output(
@@ -896,7 +897,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
             work_dir = os.path.join(self.tmpdir, "work-precheck")
             os.makedirs(work_dir, exist_ok=True)
 
-            ran = WORKER.run_poll_cycle(sites, "ci-worker", int(time.time()), work_dir, WATCH_SCRIPT_PATH)
+            ran = WORKER.run_poll_cycle(sites, "ci-worker", int(time.time()), work_dir)
             self.assertTrue(ran)
 
             # Verify Case 1 (Range poster): valid poster, fast_path, 0 upload chunks
@@ -960,7 +961,7 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
 
         # 3. Worker refuses HTTP 302 redirects (never forwards signed headers elsewhere)
         class RedirectHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, fmt, *args):
+            def log_message(self, format, *args):  # noqa: A002
                 return
 
             def do_POST(self):
@@ -1222,7 +1223,6 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "local-ci-worker",
                 int(time.time()),
                 work_dir,
-                WATCH_SCRIPT_PATH,
                 cycle_state=cycle_state,
             )
             self.assertTrue(ran)
@@ -1382,7 +1382,6 @@ class RemoteWorkerIntegrationTest(unittest.TestCase):
                 "ver-test-worker",
                 int(time.time()),
                 work_dir,
-                WATCH_SCRIPT_PATH,
                 cycle_state=cycle_state,
             )
             self.assertFalse(ran)
